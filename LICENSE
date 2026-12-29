@@ -19,19 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
----
-
-Upstream Attribution / 原项目致谢说明
-
-SuckYourDisk is an independent Windows native port inspired by the design,
-architecture, recognition philosophy, safety model, and user interface of
-suck-my-disk (https://github.com/kadaliao/suck-my-disk):
-
-  Original project: kadaliao/suck-my-disk (macOS)
-  Copyright (c) 2026 Kada Liao
-  Licensed under the MIT License
-
-This repository is independently implemented for Windows in Rust, Tauri v2,
-and React/TypeScript, and is not officially affiliated with or endorsed by
-the original author.

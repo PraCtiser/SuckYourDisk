@@ -1,0 +1,14 @@
+SuckYourDisk — Upstream Attribution & Independence Notice
+
+SuckYourDisk is an independent, community-maintained Windows native port
+inspired by the design, product philosophy, recognition architecture, safety
+model, and user interface of suck-my-disk:
+
+  Upstream project : kadaliao/suck-my-disk (macOS)
+  Repository URL   : https://github.com/kadaliao/suck-my-disk
+  Copyright        : Copyright (c) 2026 Kada Liao
+  License          : MIT License
+
+This repository is independently rewritten for Windows in Rust, Tauri v2, and
+React/TypeScript, and is not officially affiliated with or endorsed by the
+original author.

@@ -12,7 +12,7 @@ A lightweight, real-time disk usage analyzer and safe cleanup tool for Windows �
 
 - **独立性声明**：本仓库由社区独立开发与维护，**与原仓库作者无官方隶属或背书关系**。
 - **实现差异**：由于原项目为 100% 原生 macOS（SwiftUI + Swift 6 + C / `getattrlistbulk` / `FSEvents`）应用，本项目未直接复制其 macOS 原生代码，而是在充分尊重并沿用原项目产品哲学、语义识别体系、诚实净释放核算、多道安全守卫与 1:1 界面交互设计的基础上，针对 Windows 平台（Win32 / NTFS `$MFT` / USN Journal / `ReadDirectoryChangesW` / Restart Manager / Registry & MSIX / `IFileOperation` / WebView2）从零原生重写。
-- **开源协议**：与原项目保持一致，采用 **MIT License**，完整保留对原项目与原作者的致谢声明（见 [`LICENSE`](./LICENSE)）。
+- **开源协议**：与原项目保持一致，采用 **MIT License**（见 [`LICENSE`](./LICENSE)），并在 [`NOTICE`](./NOTICE) 中完整保留对原项目与原作者的致谢与独立声明。
 
 > **English Note**: SuckYourDisk is an independent, community-maintained Windows native port inspired by [`kadaliao/suck-my-disk`](https://github.com/kadaliao/suck-my-disk) (MIT License, Copyright © 2026 Kada Liao). It is not affiliated with or officially endorsed by the upstream author. All Windows engine, service, CLI, and Tauri/React UI code in this repository is rewritten from scratch for Windows.
 
