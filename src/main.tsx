@@ -1,0 +1,930 @@
+import { createRoot } from 'react-dom/client'
+import { Component, memo, useMemo, useCallback, useState, useEffect, useRef } from 'react'
+import { invoke } from '@tauri-apps/api/core'
+import { listen } from '@tauri-apps/api/event'
+import {
+  PieChart,
+  HardDrive,
+  LayoutDashboard,
+  ChartColumn,
+  Settings,
+  RefreshCw,
+  Search,
+  ChevronUp,
+  X,
+  ShieldCheck,
+  ArrowUpRight,
+  ScanLine,
+} from 'lucide-react'
+import { kinds, icons, colors, night, Thing, Model, Volume, fmt, Act, Lang } from './lib/data'
+import { TreemapView } from './Tree'
+import { TimelineView } from './TimelineView'
+import { UpdateCard, useRelease } from './UpdateCard'
+import { CleanRunView, CleanSheet, BigNumber, ThingRow, SelectedList } from './Parts'
+import './style.css'
+const pref = matchMedia('(prefers-color-scheme: dark)')
+const mini = new URLSearchParams(location.search).get('view') === 'tray'
+const CapacityBar = memo(function CapacityBar({
+  v,
+  totals,
+  palette,
+}: {
+  v: Volume
+  totals: number[]
+  palette: string[]
+}) {
+  const sum = Math.max(v.total, totals.reduce((a, b) => a + b, 0) + v.free, 1)
+  return (
+    <div className="capacity">
+      {totals.map((n, i) => (
+        <div key={i} style={{ background: palette[i], width: (n / sum) * 100 + '%' }} />
+      ))}
+    </div>
+  )
+})
+function TrayPanel({
+  v,
+  totals,
+  palette,
+  status,
+  t,
+  isDark,
+  estimate,
+}: {
+  v?: Volume
+  totals: number[]
+  palette: string[]
+  status: string
+  t: Lang
+  isDark: boolean
+  estimate: number
+}) {
+  return (
+    <div className={'app mini ' + (isDark ? 'dark' : '')}>
+      <div className="flex items-center justify-between">
+        <b>
+          {v?.mountPoint} {t('可用空间', 'Available')}
+        </b>
+        <small className="liveBadge">
+          <i />
+          {status}
+        </small>
+      </div>
+      <BigNumber value={v?.free || 0} />
+      {v && <CapacityBar {...{ v, totals, palette }} />}
+      <div className="flex items-center justify-between">
+        <span>{t('可以再腾出', 'Reclaimable')}</span>
+        <b>{fmt(estimate)}</b>
+      </div>
+      <button className="primary" onClick={() => invoke('open_main')}>
+        {t('打开 SuckYourDisk', 'Open SuckYourDisk')}
+        <ArrowUpRight size={16} />
+      </button>
+    </div>
+  )
+}
+function ExternalDiskView({
+  header,
+  children,
+  map,
+  view,
+  t,
+}: {
+  header: React.ReactNode
+  children: React.ReactNode
+  map: React.ReactNode
+  view: string
+  t: Lang
+}) {
+  const [mapped, toggle] = useState(false)
+  return (
+    <div data-volume={view}>
+      {header}
+      <div className="segments">
+        {[t('可以清理', 'Reclaim'), t('方块图', 'Disk map')].map((label, i) => (
+          <button key={i} className={mapped === !!i ? 'on' : ''} onClick={() => toggle(!!i)}>
+            {label}
+          </button>
+        ))}
+      </div>
+      {mapped ? map : children}
+    </div>
+  )
+}
+
+const selectionCommands = new Set([
+  'toggle_selection',
+  'set_selection_batch',
+  'select_all',
+  'deselect_all',
+  'invert_selection',
+])
+function Rows({
+  rows,
+  t,
+  act,
+  selected,
+  demo,
+}: {
+  rows: Thing[]
+  t: Lang
+  act: Act
+  selected: Set<string>
+  demo: boolean
+}) {
+  const [limit, more] = useState(40)
+  return (
+    <>
+      {rows.slice(0, limit).map((x) => (
+        <ThingRow key={x.id} {...{ x, t, act, selected, demo }} />
+      ))}
+      {limit < rows.length && (
+        <button onClick={() => more((n) => n + 40)}>
+          {t('显示更多', 'Show more')} ({rows.length - limit})
+        </button>
+      )}
+    </>
+  )
+}
+function App() {
+  const [m, set] = useState<Model>(),
+    [volumes, disks] = useState<Volume[]>([]),
+    [reading, setReading] = useState(false),
+    [page, nav] = useState(-1),
+    [input, search] = useState(''),
+    [modal, show] = useState(''),
+    [expand, fold] = useState(false),
+    [error, fail] = useState(''),
+    [system, dark] = useState(pref.matches),
+    [settings, configure] = useState({
+      autoUpdate: true,
+      theme: '',
+      language: '',
+      closeToTrayDestroyWebview: true,
+    }),
+    [helper, service] = useState<boolean>(),
+    [external, disk] = useState<Volume>()
+  useEffect(() => {
+    if (modal === 'settings') invoke<{ running: boolean }>('helper_status').then((x) => service(x.running))
+  }, [modal])
+  const release = useRelease(m?.demo, settings.autoUpdate)
+  const scroller = useRef<HTMLElement>(null)
+  const en = settings.language === 'en' || (!settings.language && !navigator.language.startsWith('zh'))
+  const t = useCallback<Lang>((zh, enText) => (en ? enText : zh), [en])
+  const isDark = settings.theme ? settings.theme === 'dark' : system
+  const palette = isDark ? night : colors
+
+  // Keep snapshots and selection deltas in issue order, even with asynchronous IPC.
+  const pending = useRef(Promise.resolve())
+  const act = useCallback<Act>((cmd, args) => {
+    const next = pending.current
+      .then(async () => {
+        if (selectionCommands.has(cmd)) {
+          const delta = await invoke<Pick<Model, 'selected' | 'plan'>>(cmd, args)
+          set((old) => old && { ...old, ...delta })
+          return
+        }
+        if (cmd !== 'get_state') await invoke(cmd, args)
+        if (!['update_settings', 'reveal_in_explorer', 'scan_browser_privacy'].includes(cmd))
+          set(await invoke<Model>('get_state'))
+      })
+      .catch((e) => fail(String(e)))
+    pending.current = next
+    return next
+  }, [])
+  const refresh = () => act('get_state')
+  useEffect(() => {
+    refresh()
+    invoke<typeof settings>('get_settings').then(configure)
+    const events = ['live-update', 'report-updated', 'scan-progress', 'clean-progress', 'scan-error'].map(
+      (k) =>
+        listen(k, (e) => {
+          if (k === 'scan-error') fail(String(e.payload))
+          if (k === 'scan-progress') set((s) => s && { ...s, phase: e.payload as Model['phase'] })
+          else if (k === 'clean-progress') set((s) => s && { ...s, run: e.payload as Model['run'] })
+          else refresh()
+        }),
+    )
+    const listener = () => dark(pref.matches)
+    pref.addEventListener('change', listener)
+    return () => {
+      events.forEach((p) => p.then((f) => f()))
+      pref.removeEventListener('change', listener)
+    }
+  }, [])
+  useEffect(() => {
+    if (external && page === 10 && !volumes.some((v) => v.id === external.id)) {
+      disk(undefined)
+      nav(-1)
+    }
+  }, [volumes])
+  useEffect(() => {
+    const v = m?.report?.volume
+    if (v && !v.isSystem && page === -1 && volumes.some((d) => d.id === v.id)) {
+      disk(v)
+      nav(10)
+    }
+  }, [m?.report?.volume.id, volumes])
+  useEffect(() => {
+    if (!m) return
+    const load = () => invoke<Volume[]>('list_volumes').then(disks)
+    load()
+    const off = listen('volumes-changed', load)
+    const i = setInterval(load, 15000)
+    return () => {
+      clearInterval(i)
+      off.then((f) => f())
+    }
+  }, [m?.demo])
+  useEffect(() => {
+    function key(e: KeyboardEvent) {
+      if (e.key === 'Escape') {
+        show('')
+        fold(false)
+        fail('')
+      }
+      if (e.ctrlKey && ['r', ','].includes(e.key.toLowerCase())) {
+        e.preventDefault()
+        if (!m?.run) {
+          if (e.key === ',') show('settings')
+          else act('rescan_current')
+        }
+      }
+    }
+    window.addEventListener('keydown', key)
+    return () => window.removeEventListener('keydown', key)
+  }, [m?.run])
+  function go(i: number) {
+    nav(i)
+    fold(false)
+    search('')
+    scroller.current?.scrollTo(0, 0)
+  }
+
+  const [term, debounce] = useState('')
+  useEffect(() => {
+    if (!input) {
+      debounce('')
+      return
+    }
+    const id = setTimeout(() => debounce(input.toLowerCase()), 120)
+    return () => clearTimeout(id)
+  }, [input])
+  const q = input ? term : ''
+  const selectedSet = useMemo(() => new Set(m?.selected), [m?.selected])
+  const report = m?.report
+  const { thingsByKind, totals, reclaimByKind, browsers, records, externalRows } = useMemo(() => {
+    const thingsByKind = kinds.map(() => [] as Thing[])
+    const totals = kinds.map(() => 0),
+      reclaimByKind = kinds.map(() => 0)
+    const externalRows: Thing[] = []
+    for (const x of report?.things || []) {
+      if (x.items.length) externalRows.push(x)
+      const i = kinds.indexOf(x.kind)
+      if (i < 0) continue
+      thingsByKind[i].push(x)
+      totals[i] += x.bytes
+      reclaimByKind[i] += x.reclaimable
+    }
+    totals.push(report?.userFiles || 0)
+    const browsers = new Set(thingsByKind[7].map((x) => x.title)).size
+    const records = thingsByKind[7].reduce((n, x) => x.items.reduce((a, i) => a + i.records, n), 0)
+    return {
+      thingsByKind,
+      totals,
+      reclaimByKind,
+      browsers,
+      records,
+      externalRows,
+    }
+  }, [report])
+  const rows = useMemo(
+    () =>
+      !q
+        ? thingsByKind[page] || []
+        : report?.things.filter(
+            (x) =>
+              x.path.toLowerCase().includes(q) ||
+              x.title.toLowerCase().includes(q) ||
+              x.items.some((i) => i.label.toLowerCase().includes(q)),
+          ) || [],
+    [page, q, thingsByKind, report],
+  )
+  const rowBytes = useMemo(
+    () => rows.reduce((n, x) => n + (!q && page === 5 ? x.bytes : x.reclaimable), 0),
+    [rows, q, page],
+  )
+  if (!m) return <div className="center">{error || 'SuckYourDisk'}</div>
+  const { report: r, plan, demo, phase } = m
+  const scanning = phase !== 'idle',
+    progress = typeof phase === 'object' ? phase.scanning : null
+  const names = en
+    ? [
+        'Projects',
+        'Render Frames',
+        'Dev Caches',
+        'Local Models',
+        'Large Files',
+        'Applications',
+        'App Data',
+        'Browsers',
+        'System',
+        'Your files',
+      ]
+    : [
+        '项目',
+        '渲染帧',
+        '开发缓存',
+        '本地模型',
+        '大文件',
+        '已安装应用',
+        '应用数据',
+        '浏览器',
+        '系统',
+        '你的文件',
+      ]
+  const titles = [...names.slice(0, 8), t('全盘', 'Disk map'), t('时间线', 'Timeline')]
+  const glyphs = [...icons.slice(0, 8), LayoutDashboard, ChartColumn]
+  const category = page >= 0 && page < 8
+  const byKind = (i: number) => thingsByKind[i]
+  const reclaim = (i: number) => reclaimByKind[i]
+  const metric = (i: number) =>
+    i === 7 && m?.privacyScanned
+      ? records.toLocaleString() + t(' 条', ' records')
+      : fmt(i === 5 ? totals[i] : reclaim(i))
+  function caption(i: number) {
+    const a = byKind(i)
+    if (i === 7 && !m?.privacyScanned) return t('浏览器缓存', 'Browser cache')
+    if (i === 7)
+      return (
+        browsers +
+        t(' 个浏览器的浏览记录和 Cookie；缓存 ', ' browsers · history and cookies · cache ') +
+        fmt(reclaim(i))
+      )
+    if (i === 5)
+      return (
+        a.length + t(' 个应用 · 闲置 ', ' apps · idle ') + a.filter((x) => x.detail.startsWith('idle')).length
+      )
+    if (i === 0)
+      return (
+        a.length +
+        t(' 个项目 · 沉睡 ', ' projects · sleeping ') +
+        a.filter((x) => x.detail === 'sleeping').length
+      )
+    if (i === 4) return a.flatMap((x) => x.items).length + t(' 个文件', ' files')
+    return t('占用 ', 'Used ') + fmt(totals[i])
+  }
+  const title = page === -1 ? t('概览', 'Overview') : page === 10 ? external?.mountPoint : titles[page]
+  const v = r?.volume,
+    overview = page === -1 && !q
+  const scan = async (path: string) => {
+    await act('start_scan', { path })
+    go(-1)
+  }
+  const selectedList = expand && <SelectedList items={plan.items} act={act} />
+  const overviewButton = (
+    <button
+      disabled={scanning}
+      className={page === -1 ? 'active' : ''}
+      onClick={() => {
+        if (v && !v.isSystem) {
+          scan('')
+        } else go(-1)
+      }}
+    >
+      <PieChart />
+      {t('概览', 'Overview')}
+    </button>
+  )
+  const descriptions = en
+    ? [
+        'Dependencies and build outputs · Check the restore command first.',
+        'Render sequences',
+        'Tool-managed caches · Actual savings may vary.',
+        'Downloaded weights · Keep offline copies you still need.',
+        'Files of 100 MiB or more · Recycle before removing.',
+        'Installed software',
+        'Manage storage inside each application.',
+        'Close background processes before erasing records.',
+      ]
+    : [
+        '依赖与构建产物 · 清理前请确认恢复命令',
+        '作品与渲染序列',
+        '开发工具缓存 · 实际释放空间以执行结果为准',
+        '本地模型权重 · 注意保留离线副本',
+        '100 MiB 以上的个人文件 · 先移到回收站',
+        '本机安装的软件',
+        '只读统计 · 请在应用内管理存储',
+        '清除记录前请完全退出浏览器及其后台进程',
+      ]
+  const status = scanning
+    ? progress
+      ? fmt(progress.bytes) + ' · ' + progress.files.toLocaleString() + t(' 个文件', ' files')
+      : phase === 'loading' && m.live === 'catchingUp'
+        ? t('正在同步…', 'Syncing…')
+        : t('正在分析…', 'Analyzing…')
+    : demo
+      ? t('演示模式', 'Demo')
+      : m.live === 'live'
+        ? t('实时更新', 'Live')
+        : t('实时监控已关闭', 'Offline')
+  if (mini) {
+    const current = volumes.find((d) => (v ? d.id === v.id : d.isSystem)) || v
+    return (
+      <TrayPanel
+        {...{
+          v: current,
+          totals: v ? totals : [current?.used || 0],
+          palette,
+          status,
+          t,
+          isDark,
+          estimate: plan.estimate,
+        }}
+      />
+    )
+  }
+  const breakdown = v && (
+    <>
+      <CapacityBar {...{ v, totals, palette }} />
+      <div className="legend">
+        {totals.map(
+          (n, i) =>
+            n > 0 && (
+              <span key={i}>
+                <i style={{ background: palette[i] }} />
+                {names[i]} {fmt(n)}
+              </span>
+            ),
+        )}
+      </div>
+    </>
+  )
+  return (
+    <div className={'app ' + (isDark ? 'dark' : '')}>
+      {m.run ? (
+        <CleanRunView run={m.run} act={act} t={t} />
+      ) : (
+        <>
+          <aside>
+            <div className="brand">
+              <span />
+              SuckYourDisk
+            </div>
+            {overviewButton}
+            <div className="nav">
+              {titles.map((label, i) => {
+                const Icon = glyphs[i]
+                return (
+                  <div key={i}>
+                    {[0, 7, 8].includes(i) && (
+                      <h4>
+                        {i === 0
+                          ? t('可以清理', 'Reclaim')
+                          : i === 7
+                            ? t('隐私', 'Privacy')
+                            : t('透视', 'Explore')}
+                      </h4>
+                    )}
+                    <button className={page === i ? 'active' : ''} onClick={() => go(i)}>
+                      <Icon style={{ color: palette[i] }} />
+                      {label}
+                      {i < 8 && byKind(i).length > 0 && <small>{i === 7 ? browsers : metric(i)}</small>}
+                    </button>
+                  </div>
+                )
+              })}
+              <h4>{t('其他磁盘', 'Other Disks')}</h4>
+              {volumes
+                .filter((d) => !d.isSystem)
+                .map((d) => (
+                  <button
+                    key={d.id}
+                    disabled={scanning}
+                    className={page === 10 && external?.id === d.id ? 'active' : ''}
+                    onClick={() => {
+                      disk(d)
+                      go(10)
+                      act('start_scan', { path: d.mountPoint })
+                    }}
+                  >
+                    <HardDrive />
+                    {d.mountPoint} {d.name}
+                  </button>
+                ))}
+            </div>
+            <button onClick={() => show('settings')}>
+              <Settings />
+              {t('设置', 'Settings')}
+              <small>Ctrl+,</small>
+            </button>
+            <UpdateCard t={t} release={release} demo={demo} />
+          </aside>
+          <main>
+            <header>
+              <h3>{title}</h3>
+              <div className="search">
+                <Search size={16} />
+                <input
+                  placeholder={t('搜索名称或路径', 'Search name or path')}
+                  value={input}
+                  onChange={(e) => search(e.target.value)}
+                />
+              </div>
+              <button title="Ctrl+R" disabled={scanning} onClick={() => act('rescan_current')}>
+                <RefreshCw size={15} className={scanning ? 'animate-spin' : ''} />
+                {t('重新扫描', 'Rescan')}
+              </button>
+            </header>
+            <section ref={scroller} className="body">
+              {page === 10 && external && !q ? (
+                r && v?.id === external.id ? (
+                  <ExternalDiskView
+                    key={v.id}
+                    view={v.id}
+                    t={t}
+                    header={
+                      <>
+                        <div className="flex justify-between items-end">
+                          <div>
+                            <small>
+                              {v.name} · {t('可以腾出', 'Reclaimable')}
+                            </small>
+                            <BigNumber value={reclaimByKind.reduce((n, x) => n + x, 0)} />
+                          </div>
+                          <div className="text-right">
+                            {fmt(v.free)} / {fmt(v.total)}
+                            <small>
+                              {v.fsType} · {status}
+                            </small>
+                          </div>
+                        </div>
+                        {breakdown}
+                      </>
+                    }
+                    map={<TreemapView root={r.root} revision={m.revision} {...{ palette, t, act, demo }} />}
+                  >
+                    <Rows rows={externalRows} selected={selectedSet} {...{ t, act, demo }} />
+                    {!externalRows.length && <div className="card">{t('未发现匹配项', 'No matches')}</div>}
+                  </ExternalDiskView>
+                ) : (
+                  <div className="center">
+                    <HardDrive size={44} />
+                    <BigNumber value={progress?.bytes || 0} />
+                    <p>{status}</p>
+                    {!scanning && (
+                      <button onClick={() => act('start_scan', { path: external.mountPoint })}>
+                        {t('扫描磁盘', 'Scan drive')}
+                      </button>
+                    )}
+                  </div>
+                )
+              ) : !r || !v ? (
+                <div className="center">
+                  <ScanLine size={76} color={palette[0]} />
+                  <h1>{t('看看空间都去哪了', 'See where your space goes')}</h1>
+                  <p>
+                    {t(
+                      '扫描系统盘，识别可以清理的内容。未经确认不会删除任何文件。',
+                      'Scan your system drive. Nothing is deleted without confirmation.',
+                    )}
+                  </p>
+                  {scanning ? (
+                    <>
+                      <BigNumber value={progress?.bytes || 0} />
+                      <p>{status}</p>
+                    </>
+                  ) : (
+                    <button className="primary" onClick={() => scan('')}>
+                      {t('开始扫描', 'Start scan')}
+                    </button>
+                  )}
+                </div>
+              ) : overview ? (
+                <>
+                  <div className="flex justify-between items-end">
+                    <div>
+                      <small>
+                        {v.name} {v.mountPoint} · {t('可用空间', 'Available')}
+                      </small>
+                      <BigNumber value={v.free} />
+                    </div>
+                    <div className="text-right">
+                      <b>{fmt(v.total)}</b> · {t('已用', 'Used')} {fmt(v.used)}
+                      <small>
+                        <i /> {status}
+                      </small>
+                    </div>
+                  </div>
+                  <div className="notice">
+                    <ShieldCheck size={17} />
+                    {demo
+                      ? t('演示模式 · 不会操作真实文件', 'Demo · No real files changed')
+                      : r.engine +
+                        ' · ' +
+                        t('无法访问的目录', 'Inaccessible directories') +
+                        ' ' +
+                        r.deniedDirs}
+                  </div>
+                  {breakdown}
+                  <div className="hero card">
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <b>{t('还能放心腾出', 'Ready to reclaim')}</b>
+                        <div>
+                          <BigNumber value={plan.estimate} />
+                          <button className="plain" onClick={() => fold(!expand)}>
+                            {plan.items.length} {t('项', 'items')} <ChevronUp size={14} />
+                          </button>
+                        </div>
+                      </div>
+                      <button
+                        className="primary"
+                        disabled={!plan.items.length || scanning}
+                        onClick={() => show('confirm')}
+                      >
+                        {t('一键清理', 'Clean now')}
+                      </button>
+                    </div>
+                    {selectedList}
+                  </div>
+                  <div className="gridCards">
+                    {names.slice(0, 8).map((name, i) => {
+                      const Icon = icons[i]
+                      return (
+                        <button className="card kind" key={i} onClick={() => go(i)}>
+                          <div className="flex gap-2 items-center">
+                            <Icon color={palette[i]} size={19} />
+                            {name}
+                            <ArrowUpRight size={13} className="ml-auto opacity-40" />
+                          </div>
+                          <strong>{metric(i)}</strong>
+                          <small>{caption(i)}</small>
+                        </button>
+                      )
+                    })}
+                  </div>
+                  <h3 className="mt-6 mb-3">{t('账算清楚', 'Space breakdown')}</h3>
+                  <div className="card">
+                    {r.things
+                      .filter((x) => x.kind === 'system')
+                      .map((x) => (
+                        <div key={x.id} className="flex justify-between py-1">
+                          <span>{x.title}</span>
+                          {fmt(x.bytes)}
+                        </div>
+                      ))}
+                    <small>
+                      {t('文件数', 'Files')} · {r.scannedFiles.toLocaleString()}
+                    </small>
+                  </div>
+                </>
+              ) : category || q ? (
+                <>
+                  {!q && page === 7 && !demo && !m.privacyScanned && (
+                    <div className="card">
+                      <p>
+                        {t(
+                          '默认仅统计浏览器缓存大小。点击后将以只读方式统计浏览历史、下载记录、Cookie 和表单记录的条数。',
+                          'Only cache size is scanned by default. Click below to count history, downloads, cookies and form entries in read-only mode.',
+                        )}
+                      </p>
+                      <button
+                        className="primary mt-3"
+                        disabled={reading || scanning || !!m.run}
+                        onClick={async () => {
+                          setReading(true)
+                          try {
+                            await act('scan_browser_privacy')
+                          } finally {
+                            setReading(false)
+                          }
+                        }}
+                      >
+                        {reading ? t('正在统计…', 'Counting…') : t('扫描浏览器记录', 'Scan browser records')}
+                      </button>
+                    </div>
+                  )}
+                  <div className="category">
+                    {!q && page === 7 ? (
+                      <span className="big">{metric(7)}</span>
+                    ) : (
+                      <BigNumber value={rowBytes} />
+                    )}
+                    <p>{q ? t('搜索结果', 'Results') + ' · ' + rows.length : descriptions[page]}</p>
+                  </div>
+                  {!q && (
+                    <div className="flex gap-2 my-4">
+                      {['select_all', 'deselect_all', 'invert_selection']
+                        .slice(0, [5, 7].includes(page) ? 2 : 3)
+                        .map((cmd, i) => (
+                          <button key={cmd} onClick={() => act(cmd, { kind: kinds[page] })}>
+                            {
+                              [
+                                [5, 7].includes(page) ? t('全选缓存', 'Select All Caches') : t('全选', 'All'),
+                                t('全不选', 'None'),
+                                t('反选', 'Invert'),
+                              ][i]
+                            }
+                          </button>
+                        ))}
+                    </div>
+                  )}
+                  {rows.length ? (
+                    <Rows
+                      key={[v.id, page, q].join('|')}
+                      rows={rows}
+                      selected={selectedSet}
+                      {...{ t, act, demo }}
+                    />
+                  ) : (
+                    <div className="card">{t('未发现匹配项', 'No matches')}</div>
+                  )}
+                </>
+              ) : page === 8 ? (
+                <TreemapView
+                  key={r.root}
+                  root={r.root}
+                  revision={m.revision}
+                  {...{ palette, t, act, demo }}
+                />
+              ) : (
+                <TimelineView key={r.root} t={t} names={names} palette={palette} demo={demo} />
+              )}
+            </section>
+            {!overview && (page !== 10 || external?.id === v?.id) && plan.items.length > 0 && (
+              <div className="glass float">
+                {selectedList}
+                <div className="flex items-center justify-between">
+                  <button className="plain" onClick={() => fold(!expand)}>
+                    <ChevronUp size={17} />
+                    {plan.items.length} {t('项', 'items')} · {fmt(plan.estimate)}
+                  </button>
+                  <button disabled={scanning} className="primary" onClick={() => show('confirm')}>
+                    {t('清理…', 'Clean…')}
+                  </button>
+                </div>
+              </div>
+            )}
+            {(overview || !plan.items.length) && (
+              <div className="pill glass">
+                <i />
+                {status}
+              </div>
+            )}
+          </main>
+          {modal && (
+            <div
+              className="overlay"
+              onMouseDown={(e) => {
+                if (e.target === e.currentTarget) show('')
+              }}
+            >
+              <div className="dialog card">
+                {modal === 'settings' ? (
+                  <>
+                    <h2>{t('设置', 'Settings')}</h2>
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={settings.autoUpdate}
+                        onChange={(e) => {
+                          const next = {
+                            ...settings,
+                            autoUpdate: e.target.checked,
+                          }
+                          configure(next)
+                          act('update_settings', { settings: next })
+                        }}
+                      />{' '}
+                      {t('自动检查更新', 'Automatically check for updates')}
+                    </label>
+                    <UpdateCard t={t} release={release} demo={demo} />
+                    {(['language', 'theme'] as const).map((key, j) => (
+                      <label key={key}>
+                        {j ? t('主题', 'Theme') : t('语言', 'Language')}
+                        <select
+                          value={settings[key]}
+                          onChange={(e) => {
+                            const next = { ...settings, [key]: e.target.value }
+                            configure(next)
+                            act('update_settings', { settings: next })
+                          }}
+                        >
+                          <option value="">{t('跟随系统', 'System')}</option>
+                          {j ? (
+                            <>
+                              <option value="light">{t('浅色', 'Light')}</option>
+                              <option value="dark">{t('深色', 'Dark')}</option>
+                            </>
+                          ) : (
+                            <>
+                              <option value="zh">中文</option>
+                              <option value="en">English</option>
+                            </>
+                          )}
+                        </select>
+                      </label>
+                    ))}
+                    <label>
+                      smd-helper{' '}
+                      <span>
+                        {helper === undefined
+                          ? '…'
+                          : helper
+                            ? t('已连接', 'Connected')
+                            : t('不可用', 'Unavailable')}
+                      </span>
+                    </label>
+                    <label>
+                      {t('扫描引擎', 'Scan engine')}
+                      <span>{demo ? 'Demo' : r?.engine || '—'}</span>
+                    </label>
+                    <label>
+                      {t('关闭窗口时销毁界面仅留托盘（低内存模式）', 'Release window on close and keep tray')}
+                      <input
+                        type="checkbox"
+                        checked={settings.closeToTrayDestroyWebview}
+                        onChange={(e) => {
+                          const next = {
+                            ...settings,
+                            closeToTrayDestroyWebview: e.target.checked,
+                          }
+                          configure(next)
+                          act('update_settings', { settings: next })
+                        }}
+                      />
+                    </label>
+                    <label>
+                      {t('演示模式', 'Demo')}
+                      <input
+                        type="checkbox"
+                        checked={demo}
+                        disabled={scanning}
+                        onChange={() => {
+                          go(-1)
+                          act('load_demo_mode', { enabled: !demo })
+                          show('')
+                        }}
+                      />
+                    </label>
+                    <small>
+                      Ctrl+R · {t('重新扫描', 'Rescan')}　Ctrl+, · {t('设置', 'Settings')}　Esc ·{' '}
+                      {t('关闭', 'Close')}
+                    </small>
+                    <button className="primary mt-5" onClick={() => show('')}>
+                      {t('完成', 'Done')}
+                    </button>
+                  </>
+                ) : (
+                  <CleanSheet
+                    items={plan.items}
+                    t={t}
+                    cancel={() => show('')}
+                    start={() => {
+                      show('')
+                      act('start_clean', {
+                        itemIds: plan.items.map((i) => i.id),
+                        estimate: plan.estimate,
+                      })
+                    }}
+                  />
+                )}
+              </div>
+            </div>
+          )}
+        </>
+      )}
+      {error && (
+        <div className="toast">
+          {error}
+          <button onClick={() => fail('')}>
+            <X size={14} />
+          </button>
+        </div>
+      )}
+    </div>
+  )
+}
+class Boundary extends Component<{ children: React.ReactNode }> {
+  state = { message: '' }
+  static getDerivedStateFromError(error: Error) {
+    return { message: error.message }
+  }
+  render() {
+    return this.state.message ? (
+      <div className="center">
+        <h2>SuckYourDisk</h2>
+        <p>{this.state.message}</p>
+        <button onClick={() => location.reload()}>Reload / 重新加载</button>
+      </div>
+    ) : (
+      this.props.children
+    )
+  }
+}
+createRoot(document.getElementById('root')!).render(
+  <Boundary>
+    <App />
+  </Boundary>,
+)

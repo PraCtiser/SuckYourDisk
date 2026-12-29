@@ -1,0 +1,8 @@
+[workspace]
+resolver="3"
+members=["crates/disk-core","crates/smd-cli","src-tauri","crates/smd-helper"]
+
+[profile.dev]
+debug=0
+[workspace.dependencies]
+windows={version="0.61",features=["Win32_Storage_FileSystem","Win32_System_Threading","Win32_System_IO","Win32_System_RestartManager","Win32_System_Com","Win32_UI_Shell","Win32_UI_Shell_Common","Win32_Graphics_Gdi","Win32_Security","Win32_System_WindowsProgramming"]}

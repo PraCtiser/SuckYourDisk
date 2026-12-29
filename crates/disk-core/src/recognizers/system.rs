@@ -1,0 +1,3 @@
+use super::*;
+pub fn collect(t:&ScanTree,out:&mut Vec<Thing>,v:&VolumeInfo){for rel in ["$Recycle.Bin","hiberfil.sys","pagefile.sys","swapfile.sys",r"Windows\SoftwareDistribution",r"Windows\WinSxS"]{known(t,out,ThingKind::System,rel,&format!("{}{rel}",v.mount_point),Tier::Guide,"Windows → 存储 / Storage")}
+if v.mount_point.eq_ignore_ascii_case(&t.path(0))&&t.size(0)<v.used{out.push(thing(ThingKind::System,"未扫描或无权限 / Unaccounted","",v.used-t.size(0),vec![]))}}

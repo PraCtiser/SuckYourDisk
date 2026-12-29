@@ -1,0 +1,2 @@
+use super::*;
+pub fn collect(t:&ScanTree,out:&mut Vec<Thing>){for(name,rel)in[("Ollama",r".ollama\models"),("Hugging Face",r".cache\huggingface\hub"),("ModelScope",r".cache\modelscope\hub"),("LM Studio",r".lmstudio\models"),("LM Studio",r".cache\lm-studio\models")]{known(t,out,ThingKind::Model,name,&format!(r"{}\{}",home(),rel),Tier::Yours,"重新下载 / Download again")}}

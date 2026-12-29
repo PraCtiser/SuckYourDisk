@@ -1,0 +1,10 @@
+[package]
+name="smd-helper"
+version="0.1.0"
+edition="2021"
+license="MIT"
+repository="https://github.com/PraCtiser/SuckYourDisk"
+[dependencies]
+disk-core={path="../disk-core"}
+anyhow="1"
+windows-sys={version="0.61",features=["Win32_System_Services","Win32_System_Pipes","Win32_Security_Authorization","Win32_System_Memory"]}
