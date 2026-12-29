@@ -4,6 +4,16 @@
 
 A lightweight, real-time disk usage analyzer and safe cleanup tool for Windows — built with **Rust + Tauri v2 (WebView2) + React/TypeScript**.
 
+> [!WARNING]
+> **Vibe Coding 风险提示 / Vibe Coding Disclaimer**
+>
+> 本项目是一个 **Vibe Coding（AI 辅助编程）项目**。尽管内置了多道安全守卫与自动化测试，但磁盘扫描、文件清理与软件卸载属于涉及本机数据的敏感操作，仍可能存在未覆盖的边界场景、识别误差或系统兼容性风险。
+> - 执行任何清理或卸载前，请务必在确认列表中仔细核对目标路径、操作类型与恢复命令，并做好重要数据备份；
+> - 建议先使用 `--demo` 演示模式或只读扫描熟悉界面与识别结果；
+> - **非常欢迎提交 [Issue](https://github.com/PraCtiser/SuckYourDisk/issues) 反馈 Bug、误判场景或功能建议，也欢迎 PR 共同完善本项目！**
+>
+> *English Note*: This project is developed via **Vibe Coding (AI-assisted coding)**. While multiple safety guards and automated tests are in place, disk cleanup and uninstallation are sensitive operations and may still contain edge-case bugs or unexpected behavior. Always review every item carefully before confirming cleanup and keep backups of important data. Feedback, bug reports, and suggestions are warmly welcomed via [GitHub Issues](https://github.com/PraCtiser/SuckYourDisk/issues)!
+
 ---
 
 ## 与原项目的关系与致谢 / Upstream Relationship & Acknowledgments
