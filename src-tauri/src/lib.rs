@@ -1,3 +1,6 @@
+mod multi;
+use multi::*;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 mod desktop;
 mod shell;
 use disk_core::{
@@ -19,8 +22,11 @@ use std::{
 };
 use tauri::{AppHandle, Emitter, Manager, State};
 #[derive(Default)]
-struct Model {
-    parked: std::collections::HashMap<String, Model>,
+struct AppState {
+    slots: std::collections::BTreeMap<String, Slot>,
+    scope: String,
+    revision: u64,
+    affected: Vec<String>,
     demo: bool,
     privacy_scanned: bool,
     report: Option<Arc<Report>>,
@@ -35,21 +41,16 @@ struct Model {
     run: Option<CleanRunSnapshot>,
     generation: u64,
 }
-impl Model {
-    fn switch(&mut self, id: &str) -> bool {
-        if self.report.as_ref().is_some_and(|r| r.volume_id == id) {
-            return true;
+impl AppState {
+    // Exit must be able to cancel tasks even while a planner owns the state lock.
+    fn register_tasks(&self) {
+        let mut tasks = TASKS.lock().unwrap();
+        *tasks = std::iter::once(self.cancel.clone())
+            .chain(self.slots.values().map(|p| p.cancel.clone()))
+            .collect();
+        if EXITING.load(SeqCst) {
+            self.stop()
         }
-        let mut parked = std::mem::take(&mut self.parked);
-        let mut next = parked.remove(id).unwrap_or_default();
-        next.settings = self.settings.clone();
-        std::mem::swap(self, &mut next);
-        if let Some(r) = &next.report {
-            parked.insert(r.volume_id.clone(), next);
-        }
-        self.parked = parked;
-        self.publish();
-        self.report.is_some()
     }
     fn set(&mut self, r: Report) {
         self.privacy_scanned = false;
@@ -64,10 +65,9 @@ impl Model {
         self.changed()
     }
     fn demo(&mut self) {
-        for (_, p) in self.parked.drain() {
-            p.cancel.stop()
-        }
-        self.cancel.stop();
+        self.stop();
+        self.slots.clear();
+
         self.generation += 1;
         self.demo = true;
         self.live = LiveState::Off;
@@ -107,6 +107,7 @@ impl Model {
         self.publish()
     }
     fn changed(&mut self) {
+        self.revision += 1;
         self.index = Arc::new(KindIndex::new(self.report.as_deref()));
         self.cached_plan = self.plan();
     }
@@ -123,10 +124,10 @@ impl Model {
             .unwrap_or_default()
     }
     fn busy(&self) -> bool {
-        self.run.is_some() || self.phase != ScanPhase::Idle
+        EXITING.load(SeqCst) || self.run.is_some() || self.phase != ScanPhase::Idle
     }
 }
-type Shared = Arc<Mutex<Model>>;
+type Shared = Arc<Mutex<AppState>>;
 type S<'a> = State<'a, Shared>;
 #[tauri::command]
 async fn get_state(app: AppHandle) -> Result<Value, String> {
@@ -136,21 +137,27 @@ async fn get_state(app: AppHandle) -> Result<Value, String> {
 }
 fn get_state_sync(s: S) -> Value {
     let m = s.lock().unwrap();
-    let report = m.report.clone();
-    let tree = m.tree.clone();
-    let mut snapshot = json!({
-        "privacyScanned":m.privacy_scanned,
-        "selected":m.selected,
-        "plan":m.cached_plan,
-        "demo":m.demo,
-        "live":m.live,
-        "phase":m.phase,
-        "run":m.run
-    });
-    drop(m);
-    snapshot["revision"] = json!(tree.read().unwrap().tree_revision);
-    snapshot["report"] = json!(report.as_deref());
-    snapshot
+    let volumes: Vec<_> = m
+        .slots
+        .values()
+        .filter_map(|p| {
+            let r = p.report.as_ref()?;
+            Some(json!({"volume":r.volume,"files":r.scanned_files,"live":p.live,"engine":r.engine}))
+        })
+        .collect();
+    json!({
+            "privacyScanned":m.privacy_scanned,
+            "revision":m.revision,
+            "scope":m.scope,
+            "volumes":volumes,
+            "hasReport":m.report.is_some(),
+            "selected":m.selected,
+            "plan":m.cached_plan,
+            "demo":m.demo,
+            "live":m.live,
+            "phase":m.phase,
+            "run":m.run
+    })
 }
 #[tauri::command]
 async fn get_settings(app: AppHandle) -> Result<Settings, String> {
@@ -207,12 +214,13 @@ fn load_demo_mode_sync(s: S, enabled: bool) -> Result<(), String> {
     if m.busy() {
         return Err("Busy".into());
     }
+    m.stop();
     if enabled {
         m.demo()
     } else {
         let settings = m.settings.clone();
         let generation = m.generation + 1;
-        *m = Model {
+        *m = AppState {
             generation,
             settings,
             ..Default::default()
@@ -232,11 +240,29 @@ fn get_history_sync(s: S, days: u32) -> Result<Vec<DayPoint>, String> {
     if m.demo {
         return Ok(vec![]);
     }
-    let id = m.report.as_ref().ok_or("No report")?.volume_id.clone();
+    let ids = m.ids();
     drop(m);
-    ReportStore::open()
-        .and_then(|db| db.history(&id, days))
-        .map_err(err)
+    let db = ReportStore::open().map_err(err)?;
+    let mut days_map = std::collections::BTreeMap::<String, (DayPoint, usize)>::new();
+    for id in &ids {
+        for x in db.history(id, days).map_err(err)? {
+            let (p, n) = days_map.entry(x.day.clone()).or_default();
+            *n += 1;
+            p.day = x.day;
+            p.used += x.used;
+            p.free += x.free;
+            p.project += x.project;
+            p.media += x.media;
+            p.model += x.model;
+            p.app_data += x.app_data;
+            p.dev_cache += x.dev_cache;
+        }
+    }
+    Ok(days_map
+        .into_values()
+        .filter(|(_, n)| *n == ids.len())
+        .map(|(p, _)| p)
+        .collect())
 }
 #[tauri::command]
 async fn get_day_detail(app: AppHandle, day: String) -> Result<DayDetail, String> {
@@ -249,11 +275,51 @@ fn get_day_detail_sync(s: S, day: String) -> Result<DayDetail, String> {
     if m.demo {
         return Ok(Default::default());
     }
-    let id = m.report.as_ref().ok_or("No report")?.volume_id.clone();
+    let drives: Vec<_> = m
+        .visible()
+        .map(|p| p.report.as_ref().unwrap().volume.clone())
+        .collect();
     drop(m);
-    ReportStore::open()
-        .and_then(|db| db.detail(&id, &day))
-        .map_err(err)
+    let db = ReportStore::open().map_err(err)?;
+    let mut result = DayDetail {
+        day: day.clone(),
+        ..Default::default()
+    };
+    // Compare all drives against the same day, even when some were unplugged.
+    let mut dates = std::collections::BTreeMap::<String, usize>::new();
+    for v in &drives {
+        for point in db.history(&v.id, 30).map_err(err)? {
+            if point.day < day {
+                *dates.entry(point.day).or_default() += 1;
+            }
+        }
+    }
+    result.previous_day = dates
+        .into_iter()
+        .rev()
+        .find(|(_, n)| *n == drives.len())
+        .map(|(date, _)| date);
+    for v in &drives {
+        let mut d = if drives.len() == 1 {
+            db.detail(&v.id, &day)
+        } else {
+            db.detail_since(&v.id, &day, result.previous_day.clone())
+        }
+        .map_err(err)?;
+        if drives.len() == 1 {
+            result.previous_day = d.previous_day;
+        } else {
+            for x in &mut d.changes {
+                x.thing_id = format!("{}:{}", v.id, x.thing_id);
+                x.title = format!("{} · {}", v.mount_point, x.title)
+            }
+        }
+        result.changes.extend(d.changes);
+    }
+    result
+        .changes
+        .sort_by_key(|x| std::cmp::Reverse(x.delta.unsigned_abs()));
+    Ok(result)
 }
 #[tauri::command]
 async fn check_updates(app: AppHandle, automatic: bool) -> Option<Value> {
@@ -310,210 +376,32 @@ async fn scan_browser_privacy(app: AppHandle) -> Result<(), String> {
     .map_err(err)?
 }
 fn scan_browser_privacy_sync(app: AppHandle, s: S) -> Result<(), String> {
-    let (tree, generation) = {
+    let trees = {
         let m = s.lock().unwrap();
-        if m.demo || m.busy() || m.report.is_none() {
-            return Err("No idle scan available".into());
+        if m.demo || m.busy() {
+            return Err("Busy".into());
         }
-        (m.tree.clone(), m.generation)
+        m.visible()
+            .map(|p| (p.report.as_ref().unwrap().volume_id.clone(), p.tree.clone()))
+            .collect::<Vec<_>>()
     };
-    let results = browsers::scan_privacy(&tree.read().unwrap());
-    {
+    for (id, tree) in trees {
+        let results = browsers::scan_privacy(&tree.read().unwrap());
         let mut m = s.lock().unwrap();
-        if m.busy() || generation != m.generation || !Arc::ptr_eq(&tree, &m.tree) {
-            return Err("Scan changed".into());
+        if m.busy() {
+            return Err("Busy".into());
         }
-        replace_browsers(
-            Arc::make_mut(m.report.as_mut().ok_or("No report")?),
-            results,
-        );
-        m.privacy_scanned = true;
-        m.changed();
-        m.publish();
+        let p = m
+            .slots
+            .get_mut(&id)
+            .filter(|p| Arc::ptr_eq(&tree, &p.tree))
+            .ok_or("Scan changed")?;
+        replace_browsers(Arc::make_mut(p.report.as_mut().unwrap()), results);
+        p.privacy = true;
+        m.project();
     }
     update(&app);
     Ok(())
-}
-#[tauri::command]
-async fn start_scan(app: AppHandle, path: String) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || start_scan_sync(app.clone(), app.state(), path))
-        .await
-        .map_err(err)?
-}
-fn start_scan_sync(app: AppHandle, s: S, path: String) -> Result<(), String> {
-    begin(app, s, path, false)
-}
-fn begin(app: AppHandle, s: S, path: String, force: bool) -> Result<(), String> {
-    let mut m = s.lock().unwrap();
-    if m.busy() {
-        return Err("Busy".into());
-    }
-    if m.demo {
-        m.demo();
-        update(&app);
-        return Ok(());
-    }
-    let v = volume::current(&path).map_err(err)?;
-    let root = if path.is_empty() {
-        v.mount_point.clone()
-    } else {
-        path
-    };
-    if m.switch(&v.id) && !force && m.live == LiveState::Live {
-        drop(m);
-        update(&app);
-        return Ok(());
-    }
-    m.cancel.stop();
-    m.cancel = CancelToken::default();
-    m.generation += 1;
-    let generation = m.generation;
-    let c = m.cancel.clone();
-    m.phase = ScanPhase::Loading;
-    m.live = LiveState::CatchingUp;
-    let state = s.inner().clone();
-    drop(m);
-    thread::spawn(move || {
-        let progress = |phase: ScanPhase| {
-            state.lock().unwrap().phase = phase.clone();
-            let _ = app.emit("scan-progress", phase);
-        };
-        let result: Result<_, String> = (|| {
-            let engine = if force {
-                disk_core::scanner::scan_best
-            } else {
-                disk_core::scanner::resume
-            };
-            let t = engine(&root, &v.id, &c, &|files, bytes| {
-                progress(ScanPhase::Scanning { files, bytes })
-            })
-            .map_err(err)?;
-            progress(ScanPhase::Recognizing {
-                message: "识别中 / Recognizing".into(),
-            });
-            let vol = volume::current(&root).map_err(err)?;
-            if vol.id != v.id {
-                return Err("Volume changed".into());
-            }
-            let r = report(&t, vol);
-            ReportStore::open()
-                .and_then(|db| db.save(&r, &t))
-                .map_err(err)?;
-            Ok((r, Arc::new(RwLock::new(t))))
-        })();
-
-        let (r, tree) = match result {
-            Ok(pair) => pair,
-            Err(e) => {
-                {
-                    let mut m = state.lock().unwrap();
-                    m.phase = ScanPhase::Idle;
-                    m.live = LiveState::Off;
-                }
-                let _ = app.emit("scan-error", e);
-                update(&app);
-                return;
-            }
-        };
-        {
-            let mut m = state.lock().unwrap();
-            if m.generation != generation {
-                return;
-            }
-            m.phase = ScanPhase::Idle;
-            m.tree = tree.clone();
-            m.set(r);
-            m.publish();
-            m.live = LiveState::Live
-        }
-        update(&app);
-        LiveIndex::run_throttled(tree.clone(), c, |save| {
-            if let Ok(vol) = volume::current(&root) {
-                if vol.id != v.id {
-                    return;
-                }
-                let r = {
-                    let t = tree.read().unwrap();
-                    let r = report(&t, vol);
-                    if save {
-                        let _ = ReportStore::open().and_then(|db| db.save(&r, &t));
-                    }
-                    r
-                };
-                let mut m = state.lock().unwrap();
-                let active = Arc::ptr_eq(&tree, &m.tree);
-                let slot = if active {
-                    Some(&mut *m)
-                } else {
-                    m.parked.get_mut(&v.id)
-                };
-                if let Some(p) = slot {
-                    if generation == p.generation && Arc::ptr_eq(&tree, &p.tree) {
-                        let mut r = r;
-                        // Keep the explicitly requested counts in memory only.
-                        if p.privacy_scanned {
-                            if let Some(old) = &p.report {
-                                for x in old.things.iter().filter(|x| x.kind == ThingKind::Browser)
-                                {
-                                    let records = x.items.iter().filter(|i| i.tier == Tier::Erase);
-                                    if let Some(current) =
-                                        r.things.iter_mut().find(|b| b.id == x.id)
-                                    {
-                                        current.items.extend(records.cloned());
-                                    } else if records.clone().next().is_some() {
-                                        let mut row = x.clone();
-                                        row.items.retain(|i| i.tier == Tier::Erase);
-                                        row.bytes = 0;
-                                        row.reclaimable = 0;
-                                        r.things.push(row);
-                                    }
-                                }
-                            }
-                        }
-                        p.report = Some(Arc::new(r));
-                        p.changed();
-                        if active {
-                            p.publish();
-                            drop(m);
-                            let _ = app.emit("live-update", ());
-                        }
-                    }
-                }
-            }
-        });
-        let mut m = state.lock().unwrap();
-        let active = Arc::ptr_eq(&tree, &m.tree);
-        let slot = if active {
-            Some(&mut *m)
-        } else {
-            m.parked.get_mut(&v.id)
-        };
-        if let Some(p) = slot {
-            if p.generation == generation && Arc::ptr_eq(&tree, &p.tree) {
-                p.live = LiveState::Off;
-                if active {
-                    update(&app)
-                }
-            }
-        }
-    });
-    Ok(())
-}
-#[tauri::command]
-async fn rescan_current(app: AppHandle) -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(move || rescan_current_sync(app.clone(), app.state()))
-        .await
-        .map_err(err)?
-}
-fn rescan_current_sync(app: AppHandle, s: S) -> Result<(), String> {
-    let path = s
-        .lock()
-        .unwrap()
-        .report
-        .as_ref()
-        .map(|r| r.root.clone())
-        .unwrap_or_default();
-    begin(app, s, path, true)
 }
 #[tauri::command]
 async fn toggle_selection(app: AppHandle, id: String) -> Result<Value, String> {
@@ -620,7 +508,7 @@ fn start_clean_sync(
     item_ids: Vec<String>,
     estimate: u64,
 ) -> Result<(), String> {
-    let (report, selected, demo, generation) = {
+    let (report, selected, demo, generation, volumes) = {
         let m = s.lock().unwrap();
         if m.busy() {
             return Err("Busy".into());
@@ -630,9 +518,17 @@ fn start_clean_sync(
             m.selected.clone(),
             m.demo,
             m.generation,
+            m.visible()
+                .map(|p| p.report.as_ref().unwrap().volume.clone())
+                .collect::<Vec<_>>(),
         )
     };
     let plan = verified_plan(&report, &selected, demo, &item_ids, estimate)?;
+    for v in &volumes {
+        if !volume::current(&v.mount_point).is_ok_and(|x| x.id == v.id) {
+            return Err("Volume changed".into());
+        }
+    }
     let mut m = s.lock().unwrap();
     if m.busy()
         || m.generation != generation
@@ -642,10 +538,27 @@ fn start_clean_sync(
     {
         return Err("Plan changed".into());
     }
+    m.affected = m
+        .visible()
+        .filter(|p| {
+            p.report
+                .as_ref()
+                .unwrap()
+                .things
+                .iter()
+                .flat_map(|x| &x.items)
+                .any(|i| item_ids.contains(&i.id))
+        })
+        .map(|p| p.report.as_ref().unwrap().volume_id.clone())
+        .collect();
+    for id in &m.affected {
+        m.slots[id].cancel.stop()
+    }
     m.cancel.stop();
     m.generation += 1;
     m.live = LiveState::Off;
     m.cancel = CancelToken::default();
+    m.register_tasks();
     let c = m.cancel.clone();
     let demo = m.demo;
     let state = s.inner().clone();
@@ -685,13 +598,16 @@ fn close_clean_run_sync(app: AppHandle, s: S) -> Result<(), String> {
         return Err("Busy".into());
     }
     m.run = None;
-    m.selected.clear();
-    m.cached_plan = CleanPlan::default();
+    let cleaned = std::mem::take(&mut m.cached_plan);
+    for i in cleaned.items {
+        m.selected.remove(&i.id);
+    }
     if m.demo {
         return Ok(());
     }
+    let ids = std::mem::take(&mut m.affected);
     drop(m);
-    rescan_current_sync(app, s)
+    begin(app, ids, false, false)
 }
 
 fn verified_plan(
@@ -709,7 +625,9 @@ fn verified_plan(
         if !disk_core::scanner::shared::SharedAccounting::verify(&plan.items) {
             return Err("Hard links changed or unreadable. Rescan before cleaning.".into());
         }
-        if !volume::current(&report.root).is_ok_and(|v| v.id == report.volume_id) {
+        if report.volume_id != ALL
+            && !volume::current(&report.root).is_ok_and(|v| v.id == report.volume_id)
+        {
             return Err("Volume changed".into());
         }
     }
@@ -718,11 +636,13 @@ fn verified_plan(
 fn matches_preview(plan: &CleanPlan, ids: &[String], estimate: u64) -> bool {
     plan.estimate == estimate && plan.items.iter().map(|i| &i.id).eq(ids)
 }
-fn allowed(m: &Model, p: &str) -> bool {
+fn allowed(m: &AppState, p: &str) -> bool {
     !m.demo
         && m.report.is_some()
         && Path::new(p).is_absolute()
-        && (m.index.items.contains_key(p) || m.tree.read().unwrap().find(p).is_some())
+        && m.route(p).is_some_and(|slot| {
+            m.index.items.contains_key(p) || slot.tree.read().unwrap().find(p).is_some()
+        })
 }
 #[tauri::command]
 async fn reveal_in_explorer(app: AppHandle, path: String) -> Result<(), String> {
@@ -743,11 +663,37 @@ async fn get_treemap_children(app: AppHandle, path: String) -> Result<Vec<Value>
         .map_err(err)
 }
 fn get_treemap_children_sync(s: S, path: String) -> Vec<Value> {
-    let (tree, index, root) = {
-        let m = s.lock().unwrap();
-        let Some(r) = &m.report else { return vec![] };
-        (m.tree.clone(), m.index.clone(), r.root.clone())
-    };
+    let (tree, index, root) =
+        {
+            let m = s.lock().unwrap();
+            let Some(r) = &m.report else { return vec![] };
+            if path == ALL && r.root == ALL {
+                let roots = m
+                    .visible()
+                    .map(|p| (p.report.as_ref().unwrap().root.clone(), p.tree.clone()))
+                    .collect::<Vec<_>>();
+                let index = m.index.clone();
+                drop(m);
+                return roots.into_iter().map(|(root,tree)|{
+                let t=tree.read().unwrap();
+                let subtree=children(&t,&index,0,1);
+                json!({"path":root,"name":root,"bytes":t.size(0),"dir":true,"children":subtree})
+            }).collect();
+            }
+            let root = if path.is_empty() {
+                r.root.clone()
+            } else {
+                path.clone()
+            };
+            let tree = if m.demo {
+                m.tree.clone()
+            } else if let Some(p) = m.route(&root) {
+                p.tree.clone()
+            } else {
+                return vec![];
+            };
+            (tree, m.index.clone(), root)
+        };
     let t = tree.read().unwrap();
     t.find(if path.is_empty() { &root } else { &path })
         .map(|id| children(&t, &index, id, 2))
@@ -764,8 +710,13 @@ fn add_file_sync(s: S, path: String) -> Result<(), String> {
     if m.busy() {
         return Err("Busy".into());
     }
+    let tree = if m.demo {
+        m.tree.clone()
+    } else {
+        m.route(&path).ok_or("Unknown")?.tree.clone()
+    };
     let b = {
-        let t = m.tree.read().unwrap();
+        let t = tree.read().unwrap();
         let i = t.find(&path).ok_or("Unknown")?;
         if t.nodes[i].dir || t.nodes[i].flags != 0 {
             return Err("Protected".into());
@@ -775,7 +726,19 @@ fn add_file_sync(s: S, path: String) -> Result<(), String> {
     if !m.demo {
         disk_core::reclaim::guards::Guards::check(&path).map_err(err)?
     }
-    let r = Arc::make_mut(m.report.as_mut().ok_or("No report")?);
+    let demo = m.demo;
+    let target = if demo {
+        &mut m.report
+    } else {
+        &mut m
+            .slots
+            .values_mut()
+            .find(|p| Arc::ptr_eq(&p.tree, &tree))
+            .ok_or("Unknown")?
+            .report
+    };
+    let r = Arc::make_mut(target.as_mut().ok_or("No report")?);
+
     let id = path.to_lowercase();
     if !r.things.iter().flat_map(|x| &x.items).any(|i| i.id == id) {
         let label = std::path::Path::new(&path)
@@ -806,8 +769,12 @@ fn add_file_sync(s: S, path: String) -> Result<(), String> {
         })
     }
     m.selected.insert(id);
-    m.changed();
-    m.publish();
+    if demo {
+        m.changed();
+        m.publish()
+    } else {
+        m.project()
+    }
     Ok(())
 }
 
@@ -870,16 +837,28 @@ fn children(t: &ScanTree, index: &KindIndex, id: usize, depth: u8) -> Vec<Value>
     }
     v
 }
-impl Model {
+impl AppState {
+    fn ids(&self) -> Vec<String> {
+        self.visible()
+            .map(|p| p.report.as_ref().unwrap().volume_id.clone())
+            .collect()
+    }
     fn publish(&self) {
         shell::publish(
-            (!self.demo && self.report.is_some()).then(|| (self.index.clone(), self.tree.clone())),
+            self.visible()
+                .map(|p| {
+                    (
+                        p.report.as_ref().unwrap().root.clone(),
+                        (self.index.clone(), p.tree.clone()),
+                    )
+                })
+                .collect(),
         )
     }
 }
 static CLOSE_TO_TRAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 pub fn run() {
-    let mut m = Model::default();
+    let mut m = AppState::default();
     if std::env::args().any(|a| a == "--demo") {
         m.demo()
     } else {
@@ -906,9 +885,12 @@ pub fn run() {
             scan_browser_privacy,
             desktop::open_main,
             desktop::helper_status,
+            multi::start_scan,
+            multi::cancel_scan,
+            multi::get_volume_report,
+            multi::set_scope,
             get_state,
-            start_scan,
-            rescan_current,
+            multi::rescan_current,
             toggle_selection,
             set_selection_batch,
             select_all,
@@ -935,70 +917,43 @@ pub fn run() {
                 let _ = w.hide();
                 let _ = w.destroy();
             }
-            tauri::WindowEvent::CloseRequested { .. } if w.label() == "main" => {
-                if !CLOSE_TO_TRAY.load(std::sync::atomic::Ordering::Relaxed) {
-                    w.app_handle().exit(0)
-                }
+            tauri::WindowEvent::CloseRequested { api, .. }
+                if w.label() == "main" && !EXITING.load(SeqCst) && !CLOSE_TO_TRAY.load(SeqCst) =>
+            {
+                api.prevent_close();
+                request_exit(w.app_handle());
             }
             _ => (),
         })
         .build(tauri::generate_context!())
         .expect("Tauri runtime")
         .run(|app, event| {
-            if matches!(event, tauri::RunEvent::Exit) {
-                let state = app.state::<Shared>();
-                let trees = {
-                    let m = state.lock().unwrap();
-                    std::iter::once(&*m)
-                        .chain(m.parked.values())
-                        .filter(|p| !p.demo && p.live == LiveState::Live && !p.busy())
-                        .filter_map(|p| {
-                            p.cancel.stop();
-                            p.report
-                                .as_ref()
-                                .map(|r| (p.tree.clone(), r.root.clone(), r.volume_id.clone()))
-                        })
-                        .collect::<Vec<_>>()
-                };
-                for (tree, root, id) in trees {
-                    if let Ok(vol) = volume::current(&root) {
-                        if vol.id == id {
-                            let t = tree.read().unwrap();
-                            let r = report(&t, vol);
-                            let _ = ReportStore::open().and_then(|db| db.save(&r, &t));
-                        }
+            if let tauri::RunEvent::ExitRequested { code, api, .. } = event {
+                if !EXITING.load(SeqCst) {
+                    api.prevent_exit();
+                    if code.is_some() || !CLOSE_TO_TRAY.load(SeqCst) {
+                        request_exit(app)
                     }
                 }
-            }
-            if let tauri::RunEvent::ExitRequested {
-                code: None, api, ..
-            } = event
-            {
-                api.prevent_exit()
             }
         })
 }
 
 #[test]
-fn independent_volumes_keep_selection() {
-    let mut m = Model::default();
+fn startup_defaults() {
+    let m = AppState::default();
     assert!(m.settings.close_to_tray_destroy_webview);
-    let mut a = DemoData::report();
-    a.volume_id = "a".into();
-    m.set(a);
-    m.selected = HashSet::from(["one".into()]);
-    let first = m.tree.clone();
-    assert!(!m.switch("b"));
-    let mut b = DemoData::report();
-    b.volume_id = "b".into();
-    m.set(b);
-    m.selected = HashSet::from(["two".into()]);
-    assert!(m.switch("a"));
-    assert!(Arc::ptr_eq(&m.tree, &first));
-    assert!(m.selected.contains("one"));
-    assert!(m.switch("b"));
-    assert!(!Arc::ptr_eq(&m.tree, &first));
-    assert!(m.selected.contains("two"))
+    assert!(!m.settings.auto_scan);
+    let old: Settings = serde_json::from_value(json!({"language":"en"})).unwrap();
+    assert!(!old.auto_scan && old.selected_volumes.is_empty());
+    let next = Settings {
+        auto_scan: true,
+        selected_volumes: vec!["a".into(), "b".into()],
+        ..old
+    };
+    let saved: Settings = serde_json::from_value(json!(next)).unwrap();
+    assert!(saved.auto_scan);
+    assert_eq!(saved.selected_volumes, next.selected_volumes);
 }
 
 #[test]
@@ -1108,4 +1063,44 @@ fn verified_cleanup_rejects_changed_links() {
     assert!(!target.exists(), "{result:?}");
     assert_eq!(fs::read(outside).unwrap(), b"data");
     fs::remove_dir_all(root).unwrap();
+}
+
+static TASKS: Mutex<Vec<CancelToken>> = Mutex::new(Vec::new());
+static EXITING: AtomicBool = AtomicBool::new(false);
+fn request_exit(app: &AppHandle) {
+    if EXITING.swap(true, SeqCst) {
+        return;
+    }
+    desktop::stop();
+    for w in app.webview_windows().values() {
+        let _ = w.hide();
+    }
+    drop(app.remove_tray_by_id("disk"));
+    for token in TASKS.lock().unwrap().iter() {
+        token.stop()
+    }
+    let state = app.state::<Shared>().inner().clone();
+    let app = app.clone();
+    thread::spawn(move || {
+        let (tx, rx) = std::sync::mpsc::channel();
+        thread::spawn(move || {
+            let pending = {
+                let m = state.lock().unwrap_or_else(|e| e.into_inner());
+                m.stop();
+                m.slots
+                    .values()
+                    .filter(|p| p.dirty.load(SeqCst))
+                    .filter_map(|p| Some((p.durable.clone()?, p.tree.clone())))
+                    .collect::<Vec<_>>()
+            };
+            for (r, t) in pending {
+                if let Ok(t) = t.read() {
+                    let _ = ReportStore::open().and_then(|db| db.save(&r, &t));
+                }
+            }
+            let _ = tx.send(());
+        });
+        let _ = rx.recv_timeout(std::time::Duration::from_millis(1400));
+        app.exit(0);
+    });
 }

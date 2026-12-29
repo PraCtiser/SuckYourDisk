@@ -15,8 +15,11 @@ impl ReportStore {
     }
     pub fn at(dir: PathBuf) -> Result<Self> {
         std::fs::create_dir_all(&dir)?;
+        static INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = INIT.lock().unwrap();
         let db = Connection::open(dir.join("smd.sqlite"))?;
-        db.execute_batch("CREATE TABLE IF NOT EXISTS history(id TEXT PRIMARY KEY,stamp INTEGER,cache TEXT);
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS history(id TEXT PRIMARY KEY,stamp INTEGER,cache TEXT);
 CREATE TABLE IF NOT EXISTS volume_history(id TEXT,day TEXT,used INTEGER,free INTEGER,PRIMARY KEY(id,day));
 CREATE TABLE IF NOT EXISTS thing_history(id TEXT,day TEXT,key TEXT,title TEXT,bytes INTEGER,PRIMARY KEY(id,day,key));
 CREATE TABLE IF NOT EXISTS journal(stamp INTEGER,path TEXT,data TEXT);")?;
@@ -49,15 +52,22 @@ CREATE TABLE IF NOT EXISTS journal(stamp INTEGER,path TEXT,data TEXT);")?;
                 .filter(char::is_ascii_alphanumeric)
                 .collect::<String>()
         );
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let temp = format!(
+            "{key}.{}.{}",
+            std::process::id(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        );
+        let tmp = self.1.join(format!("{temp}.tmp"));
+        t.save_to_file(&tmp)?;
+        let idx = tmp;
+        let tmp = self.1.join(format!("{temp}.json.tmp"));
+        std::fs::write(&tmp, serde_json::to_vec(r)?)?;
         let tx = rusqlite::Transaction::new_unchecked(
             &self.0,
             rusqlite::TransactionBehavior::Immediate,
         )?;
-        let tmp = self.1.join(format!("{key}.tmp"));
-        t.save_to_file(&tmp)?;
-        std::fs::rename(tmp, self.1.join(format!("{key}.idx")))?;
-        let tmp = self.1.join(format!("{key}.json.tmp"));
-        std::fs::write(&tmp, serde_json::to_vec(r)?)?;
+        std::fs::rename(idx, self.1.join(format!("{key}.idx")))?;
         std::fs::rename(tmp, self.1.join(format!("{key}.json")))?;
         tx.execute(
             "REPLACE INTO history VALUES(?,?,?)",
@@ -205,6 +215,14 @@ CREATE TABLE IF NOT EXISTS journal(stamp INTEGER,path TEXT,data TEXT);")?;
             params![id, day],
             |r| r.get(0),
         )?;
+        self.detail_since(id, day, previous_day)
+    }
+    pub fn detail_since(
+        &self,
+        id: &str,
+        day: &str,
+        previous_day: Option<String>,
+    ) -> Result<DayDetail> {
         let mut q=self.0.prepare("WITH changes AS (SELECT key,kind,coalesce(max(title) FILTER(WHERE day=?2),max(title)) title,
 coalesce(sum(bytes) FILTER(WHERE day=?2),0) current_bytes,coalesce(sum(bytes) FILTER(WHERE day=?3),0) old,count(*) FILTER(WHERE day=?3)=0 fresh
 FROM thing_history WHERE id=?1 AND day IN (?2,?3) AND kind IS NOT NULL GROUP BY key,kind)
@@ -231,4 +249,46 @@ SELECT key,kind,title,current_bytes,old,fresh,current_bytes-old FROM changes WHE
             .execute("INSERT INTO journal VALUES(unixepoch(),?,?)", [p, data])?;
         Ok(())
     }
+}
+
+#[test]
+fn concurrent_snapshots() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("test-output")
+        .join(format!("wal-{}", std::process::id()));
+    std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+    std::fs::create_dir(&dir).unwrap();
+    std::thread::scope(|s| {
+        for id in ["a", "b", "a", "b"] {
+            let dir = dir.clone();
+            s.spawn(move || {
+                let db = ReportStore::at(dir).unwrap();
+                assert_eq!(
+                    db.0.query_row("PRAGMA journal_mode", [], |r| r.get::<_, String>(0))
+                        .unwrap(),
+                    "wal"
+                );
+                let mut t = ScanTree::default();
+                t.volume_id = id.into();
+                t.add(SmNode::default(), None);
+                let r = Report {
+                    volume_id: id.into(),
+                    created_at: chrono::Utc::now().timestamp(),
+                    ..Default::default()
+                };
+                db.save(&r, &t).unwrap();
+            });
+        }
+    });
+    let db = ReportStore::at(dir.clone()).unwrap();
+    for id in ["a", "b"] {
+        assert_eq!(db.snapshot(id).unwrap().volume_id, id)
+    }
+    drop(db);
+    assert!(!dir.read_dir().unwrap().any(|e| e
+        .unwrap()
+        .path()
+        .extension()
+        .is_some_and(|s| s == "tmp")));
+    std::fs::remove_dir_all(dir).unwrap();
 }

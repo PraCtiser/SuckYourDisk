@@ -410,10 +410,18 @@ impl App {
             })
         };
         let size = |p: &PathBuf| node(p).map(|n| t.size(n)).unwrap_or(0);
+        let owner = if self.install.is_absolute() {
+            self.install
+                .to_string_lossy()
+                .to_lowercase()
+                .starts_with(&scope.to_string_lossy().to_lowercase())
+        } else {
+            node(&fallback).is_some()
+        };
         let bytes = root
             .map(|n| t.size(n))
             .filter(|b| *b > 0)
-            .unwrap_or(self.estimate)
+            .unwrap_or(if owner { self.estimate } else { 0 })
             + data.iter().map(size).sum::<u64>();
         let mut items = vec![];
         let mut ids = vec![];
@@ -433,6 +441,9 @@ impl App {
                     .collect(),
             ),
         ] {
+            if uninstall && !owner {
+                continue;
+            }
             let enabled = if uninstall {
                 !self.package.is_empty() || !self.cmd.is_empty()
             } else {
@@ -457,6 +468,9 @@ impl App {
             );
             i.app = i.label.clone();
             i.id = format!("app:{}:{}", self.key, i.app);
+            if !owner {
+                i.id.push_str(&t.path(0));
+            }
             if uninstall {
                 i.label = format!("{} · uninstall", self.name);
                 i.covers = ids.clone();

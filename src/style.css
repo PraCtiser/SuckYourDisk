@@ -89,3 +89,12 @@ code,.warn{font-size:12px;overflow-wrap:anywhere}code{color:var(--muted)}
 
 .card.row{content-visibility:auto;contain-intrinsic-size:0 74px}
 .mapArea{position:relative;flex:1;min-height:0}.mapArea canvas{position:absolute;inset:0;height:100%}.mapHover{position:absolute;pointer-events:none;border-radius:7px;box-shadow:inset 0 0 0 2px white;background:#ffffff1a}
+
+.driveGrid{display:grid;width:100%;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;margin:16px 0}
+.center .driveGrid{max-width:660px;overflow:auto}
+.driveGrid .drive{display:flex;align-items:center;gap:14px;text-align:left;padding:16px;cursor:pointer;overflow:hidden}
+.drive:has(:checked){border-color:var(--blue);box-shadow:inset 0 0 0 1px var(--blue)}
+.drive input{accent-color:var(--blue);width:18px;height:18px}
+.drive small{display:block;margin-top:5px}
+.scopes{max-width:32%;overflow:auto;margin:0}
+.scopes button{min-width:max-content}

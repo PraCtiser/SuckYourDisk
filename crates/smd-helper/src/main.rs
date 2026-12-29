@@ -12,11 +12,16 @@ use windows_sys::Win32::{
 static STOP: OnceLock<CancelToken> = OnceLock::new();
 const NAME: &str = "smd-helper";
 fn serve() -> Result<()> {
+    serve_named(PIPE, STOP.get_or_init(Default::default))
+}
+fn serve_named(name: &str, c: &CancelToken) -> Result<()> {
     unsafe {
-        let c = STOP.get_or_init(Default::default);
         let mut sd = null_mut();
-        // Interactive clients have read/write data only, never FILE_CREATE_PIPE_INSTANCE.
-        let acl = wide("D:P(D;;GA;;;NU)(D;;GA;;;AN)(A;;GA;;;SY)(A;;GA;;;BA)(A;;0x12019b;;;IU)");
+        // Only the owner (also supports unprivileged foreground mode), SYSTEM and
+        // administrators can create instances. Interactive clients get data access only.
+        let acl = wide(
+            "D:P(D;;GA;;;NU)(D;;GA;;;AN)(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;OW)(A;;0x12019b;;;IU)",
+        );
         ensure!(
             ConvertStringSecurityDescriptorToSecurityDescriptorW(
                 acl.as_ptr(),
@@ -30,21 +35,54 @@ fn serve() -> Result<()> {
             lpSecurityDescriptor: sd,
             bInheritHandle: 0,
         };
-        let h = CreateNamedPipeW(
-            wide(PIPE).as_ptr(),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
-            PIPE_TYPE_BYTE | PIPE_REJECT_REMOTE_CLIENTS | PIPE_NOWAIT,
-            1,
-            65536,
-            4096,
-            0,
-            &sa,
-        );
-        LocalFree(sd);
-        if h == INVALID_HANDLE_VALUE {
-            return Err(io::Error::last_os_error().into());
+        let mut listeners = Vec::new();
+        for n in 0..4 {
+            let h = CreateNamedPipeW(
+                wide(name).as_ptr(),
+                PIPE_ACCESS_DUPLEX
+                    | if n == 0 {
+                        FILE_FLAG_FIRST_PIPE_INSTANCE
+                    } else {
+                        0
+                    },
+                PIPE_TYPE_BYTE | PIPE_REJECT_REMOTE_CLIENTS | PIPE_NOWAIT,
+                4,
+                65536,
+                4096,
+                0,
+                &sa,
+            );
+
+            if h == INVALID_HANDLE_VALUE {
+                let e = io::Error::last_os_error();
+                LocalFree(sd);
+                return Err(e.into());
+            }
+            listeners.push(File::from_raw_handle(h));
         }
-        let f = File::from_raw_handle(h);
+        LocalFree(sd);
+        std::thread::scope(|scope| {
+            let workers: Vec<_> = listeners
+                .into_iter()
+                .map(|f| {
+                    scope.spawn(move || {
+                        let result = listen(f, c);
+                        c.stop();
+                        result
+                    })
+                })
+                .collect();
+            for w in workers {
+                w.join().unwrap()?;
+            }
+            Ok(())
+        })
+    }
+}
+fn listen(f: File, c: &CancelToken) -> Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    unsafe {
+        let h = f.as_raw_handle();
         while !c.stopped() {
             if ConnectNamedPipe(h, null_mut()) == 0 {
                 match GetLastError() {
@@ -176,4 +214,30 @@ fn main() -> Result<()> {
         _ => anyhow::bail!("status | install | uninstall | --foreground"),
     };
     Ok(())
+}
+
+#[test]
+fn concurrent_clients_use_isolated_pipe() {
+    let name = format!(r"\\.\pipe\smd-test-{}", std::process::id());
+    let stop = CancelToken::default();
+    std::thread::scope(|s| {
+        let server = s.spawn(|| serve_named(&name, &stop));
+        let ready = (0..40).any(|_| {
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            matches!(
+                HelperClient::connect(&name, Request::Ping),
+                Ok(Response::Pong)
+            )
+        });
+        let clients: Vec<_> = (0..8)
+            .map(|_| s.spawn(|| HelperClient::connect(&name, Request::Ping)))
+            .collect();
+        let replies: Vec<_> = clients.into_iter().map(|c| c.join()).collect();
+        stop.stop();
+        server.join().unwrap().unwrap();
+        assert!(ready);
+        for reply in replies {
+            assert!(matches!(reply.unwrap().unwrap(), Response::Pong))
+        }
+    });
 }

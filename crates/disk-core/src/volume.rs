@@ -87,3 +87,36 @@ pub fn current(path: &str) -> anyhow::Result<VolumeInfo> {
         })
         .ok_or_else(|| anyhow::anyhow!("Volume unavailable"))
 }
+
+// Unknown or spanned volumes force serial scheduling for the batch.
+pub fn physical_disk(root: &str) -> Option<u32> {
+    use std::{os::windows::fs::OpenOptionsExt, os::windows::io::AsRawHandle};
+    use windows_sys::Win32::{
+        Storage::FileSystem::IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+        System::{Ioctl::VOLUME_DISK_EXTENTS, IO::DeviceIoControl},
+    };
+    let drive = root.strip_suffix('\\')?;
+    if drive.len() != 2 || !drive.ends_with(':') {
+        return None;
+    }
+    let f = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .share_mode(7)
+        .open(format!(r"\\.\{drive}"))
+        .ok()?;
+    let mut ext = VOLUME_DISK_EXTENTS::default();
+    let mut bytes = 0;
+    let ok = unsafe {
+        DeviceIoControl(
+            f.as_raw_handle(),
+            IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+            std::ptr::null(),
+            0,
+            (&raw mut ext).cast(),
+            std::mem::size_of_val(&ext) as u32,
+            &mut bytes,
+            std::ptr::null_mut(),
+        )
+    };
+    (ok != 0 && ext.NumberOfDiskExtents == 1).then_some(ext.Extents[0].DiskNumber)
+}

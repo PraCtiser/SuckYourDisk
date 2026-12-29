@@ -92,6 +92,9 @@ impl HelperClient {
         Self::connect(PIPE, req)
     }
     pub fn connect(name: &str, req: Request) -> Result<Response> {
+        Self::cancellable(name, req, &CancelToken::default())
+    }
+    pub fn cancellable(name: &str, req: Request, c: &CancelToken) -> Result<Response> {
         use windows_sys::Win32::Storage::FileSystem::*;
         let max = match req {
             Request::ScanMft { .. } => 128 << 20,
@@ -108,32 +111,52 @@ impl HelperClient {
         let worker = std::thread::spawn(move || {
             let _ = tx.send((|| {
                 let mut f = unsafe {
-                    let h = CreateFileW(
-                        volume::wide(&name).as_ptr(),
-                        FILE_READ_DATA | FILE_WRITE_DATA,
-                        0,
-                        std::ptr::null(),
-                        OPEN_EXISTING,
-                        SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
-                        std::ptr::null_mut(),
-                    );
-                    if h == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
-                        return Err(std::io::Error::last_os_error().into());
+                    let mut retries = 8;
+                    loop {
+                        let h = CreateFileW(
+                            volume::wide(&name).as_ptr(),
+                            FILE_READ_DATA | FILE_WRITE_DATA,
+                            0,
+                            std::ptr::null(),
+                            OPEN_EXISTING,
+                            SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+                            std::ptr::null_mut(),
+                        );
+                        if h == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+                            let e = std::io::Error::last_os_error();
+                            if e.raw_os_error()
+                                == Some(windows_sys::Win32::Foundation::ERROR_PIPE_BUSY as i32)
+                                && retries > 0
+                            {
+                                retries -= 1;
+                                std::thread::sleep(std::time::Duration::from_millis(60));
+                                continue;
+                            }
+                            return Err(e.into());
+                        }
+                        break File::from_raw_handle(h);
                     }
-                    File::from_raw_handle(h)
                 };
                 send(&mut f, &req)?;
                 receive(&mut f, max)
             })());
         });
         use std::os::windows::io::AsRawHandle;
-        match rx.recv_timeout(Duration::from_secs(timeout)) {
-            Ok(v) => v,
-            Err(e) => {
-                unsafe {
-                    windows_sys::Win32::System::IO::CancelSynchronousIo(worker.as_raw_handle());
+        let start = std::time::Instant::now();
+        loop {
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(v) => return v,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    if !c.stopped() && start.elapsed() < Duration::from_secs(timeout) =>
+                {
+                    continue
                 }
-                Err(e.into())
+                Err(e) => {
+                    unsafe {
+                        windows_sys::Win32::System::IO::CancelSynchronousIo(worker.as_raw_handle());
+                    }
+                    return Err(e.into());
+                }
             }
         }
     }

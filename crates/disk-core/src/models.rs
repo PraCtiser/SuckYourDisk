@@ -92,6 +92,8 @@ pub enum Engine {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Settings {
+    pub auto_scan: bool,
+    pub selected_volumes: Vec<String>,
     pub auto_update: bool,
     pub theme: String,
     pub language: String,
@@ -100,6 +102,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            auto_scan: false,
+            selected_volumes: vec![],
             auto_update: true,
             theme: String::new(),
             language: String::new(),

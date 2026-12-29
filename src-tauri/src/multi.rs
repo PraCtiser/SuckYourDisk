@@ -1,0 +1,568 @@
+use super::*;
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+pub(super) const ALL: &str = "__all__";
+#[derive(Default)]
+pub(super) struct Slot {
+    pub report: Option<Arc<Report>>,
+    pub durable: Option<Arc<Report>>,
+    pub tree: Arc<RwLock<ScanTree>>,
+    pub cancel: CancelToken,
+    pub dirty: Arc<AtomicBool>,
+    pub live: bool,
+    pub progress: (u64, u64),
+    pub privacy: bool,
+}
+impl AppState {
+    pub fn visible(&self) -> impl Iterator<Item = &Slot> {
+        self.slots
+            .iter()
+            .filter(|(id, p)| p.report.is_some() && (self.scope == ALL || &self.scope == *id))
+            .map(|(_, p)| p)
+    }
+    pub fn route(&self, path: &str) -> Option<&Slot> {
+        self.visible()
+            .find(|p| Path::new(path).starts_with(&p.report.as_ref().unwrap().root))
+    }
+    pub fn stop(&self) {
+        self.cancel.stop();
+        for p in self.slots.values() {
+            p.cancel.stop()
+        }
+    }
+    fn progress(&self) -> ScanPhase {
+        let (files, bytes) = self
+            .slots
+            .values()
+            .fold((0, 0), |(f, b), p| (f + p.progress.0, b + p.progress.1));
+        ScanPhase::Scanning { files, bytes }
+    }
+    pub fn project(&mut self) {
+        let ids: HashSet<_> = self
+            .slots
+            .values()
+            .filter_map(|p| p.report.as_ref())
+            .flat_map(|r| &r.things)
+            .flat_map(|t| &t.items)
+            .map(|i| &i.id)
+            .collect();
+        self.selected.retain(|id| ids.contains(id));
+        let reports: Vec<_> = self.visible().filter_map(|p| p.report.clone()).collect();
+        self.privacy_scanned = !reports.is_empty() && self.visible().all(|p| p.privacy);
+        self.live = if !reports.is_empty() && self.visible().all(|p| p.live) {
+            LiveState::Live
+        } else {
+            LiveState::Off
+        };
+        self.report = merge(&reports);
+        self.changed();
+        self.publish();
+    }
+}
+fn merge(reports: &[Arc<Report>]) -> Option<Arc<Report>> {
+    if reports.len() < 2 {
+        return reports.first().cloned();
+    }
+    let mut r = Report {
+        volume_id: ALL.into(),
+        root: ALL.into(),
+        volume: VolumeInfo {
+            id: ALL.into(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut seen = HashMap::<String, usize>::new();
+    for x in reports {
+        r.volume.free += x.volume.free;
+        r.volume.total += x.volume.total;
+        r.volume.used += x.volume.used;
+        r.created_at = r.created_at.max(x.created_at);
+        r.user_files += x.user_files;
+        r.scanned_files += x.scanned_files;
+        r.scanned_bytes += x.scanned_bytes;
+        r.denied_dirs += x.denied_dirs;
+        for t in &x.things {
+            let mut t = t.clone();
+            if t.kind == ThingKind::System {
+                t.id = format!("{}:{}", x.volume_id, t.id);
+                t.title = format!("{} · {}", x.volume.mount_point, t.title);
+            }
+            if matches!(t.kind, ThingKind::App | ThingKind::LargeFile) {
+                if let Some(&i) = seen.get(&t.id) {
+                    let row = &mut r.things[i];
+                    row.bytes += t.bytes;
+                    row.reclaimable += t.reclaimable;
+                    for item in t.items {
+                        if !row.items.iter().any(|a| a.id == item.id) {
+                            row.items.push(item)
+                        }
+                    }
+                    continue;
+                }
+                seen.insert(t.id.clone(), r.things.len());
+            }
+            r.things.push(t);
+        }
+    }
+    r.things.sort_by_key(|x| std::cmp::Reverse(x.bytes));
+    r.applications = r
+        .things
+        .iter()
+        .filter(|x| x.kind == ThingKind::App)
+        .map(|x| x.bytes)
+        .sum();
+    Some(Arc::new(r))
+}
+#[tauri::command]
+pub(super) async fn get_volume_report(app: AppHandle, id: String) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Shared>();
+        let m = state.lock().unwrap();
+        let report = if id == m.scope {
+            m.report.clone()
+        } else {
+            m.slots.get(&id).and_then(|p| p.report.clone())
+        };
+        drop(m);
+        json!(report.as_deref())
+    })
+    .await
+    .map_err(err)
+}
+#[tauri::command]
+pub(super) async fn set_scope(app: AppHandle, id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Shared>();
+        let mut m = state.lock().unwrap();
+        if m.busy() || m.demo || (id != ALL && !m.slots.contains_key(&id)) {
+            return Err("Unavailable".into());
+        }
+        m.scope = id;
+        m.project();
+        drop(m);
+        update(&app);
+        Ok(())
+    })
+    .await
+    .map_err(err)?
+}
+#[tauri::command]
+pub(super) async fn cancel_scan(app: AppHandle) {
+    let _ = tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<Shared>();
+        let m = state.lock().unwrap();
+        if m.phase != ScanPhase::Idle {
+            m.cancel.stop()
+        }
+    })
+    .await;
+}
+#[tauri::command]
+pub(super) async fn start_scan(app: AppHandle, ids: Vec<String>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || begin(app, ids, true, false))
+        .await
+        .map_err(err)?
+}
+pub(super) fn rescan_current_sync(app: AppHandle, s: S) -> Result<(), String> {
+    let m = s.lock().unwrap();
+    if m.demo {
+        return Ok(());
+    }
+    let mut ids: Vec<_> = m
+        .visible()
+        .map(|p| p.report.as_ref().unwrap().volume_id.clone())
+        .collect();
+    if ids.is_empty() {
+        ids = m.settings.selected_volumes.clone()
+    }
+    drop(m);
+    if ids.is_empty() {
+        return Err("请先选择分区 / Select drives first".into());
+    }
+    begin(app, ids, false, false)
+}
+#[tauri::command]
+pub(super) async fn rescan_current(app: AppHandle) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || rescan_current_sync(app.clone(), app.state()))
+        .await
+        .map_err(err)?
+}
+fn batches(disks: Vec<(Option<u32>, VolumeInfo)>) -> Vec<Vec<VolumeInfo>> {
+    let serial = disks.iter().any(|(n, _)| n.is_none());
+    let mut groups = std::collections::BTreeMap::new();
+    for (n, v) in disks {
+        groups
+            .entry(if serial { None } else { n })
+            .or_insert_with(Vec::new)
+            .push(v)
+    }
+    groups.into_values().collect()
+}
+pub(super) fn begin(
+    app: AppHandle,
+    ids: Vec<String>,
+    replace: bool,
+    resume: bool,
+) -> Result<(), String> {
+    let mut seen = HashSet::new();
+    let targets: Vec<_> = volume::list()
+        .into_iter()
+        .filter(|v| ids.contains(&v.id) && seen.insert(v.id.clone()))
+        .collect();
+    if targets.is_empty() || (!resume && targets.len() != ids.len()) {
+        return Err("分区不可用 / Drive unavailable".into());
+    }
+    let state = app.state::<Shared>().inner().clone();
+    let mut m = state.lock().unwrap();
+    if m.demo || m.busy() {
+        return Err("Busy".into());
+    }
+    if replace {
+        m.slots.retain(|id, p| {
+            if !ids.contains(id) {
+                p.cancel.stop();
+                false
+            } else {
+                true
+            }
+        });
+        m.scope = ALL.into();
+    }
+    for p in m.slots.values_mut() {
+        p.progress = (0, 0)
+    }
+    for v in &targets {
+        let p = m.slots.entry(v.id.clone()).or_default();
+        p.cancel.stop();
+        p.live = false;
+        p.cancel = Default::default();
+    }
+    m.generation += 1;
+    m.phase = ScanPhase::Loading;
+    m.cancel = Default::default();
+    m.register_tasks();
+    let cancel = m.cancel.clone();
+    m.project();
+    drop(m);
+    update(&app);
+    thread::spawn(move || {
+        let groups = batches(
+            targets
+                .into_iter()
+                .map(|v| (volume::physical_disk(&v.mount_point), v))
+                .collect(),
+        );
+        let queue = Mutex::new(groups.into_iter());
+        thread::scope(|scope| {
+            for _ in 0..2 {
+                scope.spawn(|| loop {
+                    let Some(group) = queue.lock().unwrap().next() else {
+                        break;
+                    };
+                    for v in group {
+                        if cancel.stopped() {
+                            return;
+                        }
+                        if let Err(e) = scan_one(&app, &state, &v, &cancel, resume) {
+                            if !cancel.stopped() {
+                                let _ = app.emit("scan-error", format!("{} {e}", v.mount_point));
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let mut m = state.lock().unwrap();
+        m.slots.retain(|_, p| p.report.is_some());
+        m.phase = ScanPhase::Idle;
+        m.project();
+        drop(m);
+        update(&app);
+    });
+    Ok(())
+}
+
+fn scan_one(
+    app: &AppHandle,
+    state: &Shared,
+    v: &VolumeInfo,
+    c: &CancelToken,
+    resume: bool,
+) -> Result<(), String> {
+    let root = &v.mount_point;
+    let engine = if resume {
+        disk_core::scanner::resume
+    } else {
+        disk_core::scanner::scan_best
+    };
+    let progress = |files, bytes| {
+        let mut m = state.lock().unwrap();
+        if let Some(p) = m.slots.get_mut(&v.id) {
+            p.progress = (files, bytes);
+            m.phase = m.progress();
+            let phase = m.phase.clone();
+            drop(m);
+            let _ = app.emit("scan-progress", phase);
+        }
+    };
+    let t = engine(root, &v.id, c, &progress).map_err(err)?;
+    if c.stopped() {
+        return Ok(());
+    }
+    progress(t.nodes[0].files, t.nodes[0].bytes);
+    let vol = volume::current(root).map_err(err)?;
+    if vol.id != v.id {
+        return Err("Volume changed".into());
+    }
+    let r = Arc::new(report(&t, vol));
+    if c.stopped() {
+        return Ok(());
+    }
+    ReportStore::open()
+        .and_then(|db| db.save(&r, &t))
+        .map_err(err)?;
+    let tree = Arc::new(RwLock::new(t));
+    let mut m = state.lock().unwrap();
+    if c.stopped() {
+        return Ok(());
+    }
+    let p = m.slots.get_mut(&v.id).ok_or("Disconnected")?;
+    let previous = p.report.replace(r.clone());
+    p.tree = tree.clone();
+    p.durable = Some(r.clone());
+    p.privacy = false;
+    p.live = true;
+    p.dirty = Default::default();
+    let token = p.cancel.clone();
+    let dirty = p.dirty.clone();
+    if let Some(old) = previous {
+        for i in old.things.iter().flat_map(|t| &t.items) {
+            m.selected.remove(&i.id);
+        }
+    }
+    m.selected.extend(
+        r.things
+            .iter()
+            .flat_map(|t| &t.items)
+            .filter(|i| i.preselected)
+            .map(|i| i.id.clone()),
+    );
+    m.project();
+    drop(m);
+    update(app);
+    let (app, state, id, root) = (app.clone(), state.clone(), v.id.clone(), root.clone());
+    thread::spawn(move || {
+        LiveIndex::run_tracked(tree.clone(), token.clone(), dirty.clone(), |save| {
+            let Ok(vol) = volume::current(&root) else {
+                return;
+            };
+            if vol.id != id || token.stopped() {
+                return;
+            }
+            let fresh = {
+                let t = tree.read().unwrap();
+                let r = report(&t, vol);
+                if save
+                    && !token.stopped()
+                    && ReportStore::open().and_then(|db| db.save(&r, &t)).is_ok()
+                {
+                    dirty.store(false, SeqCst)
+                }
+                Arc::new(r)
+            };
+            let mut m = state.lock().unwrap();
+            let Some(p) = m.slots.get_mut(&id) else {
+                return;
+            };
+            if token.stopped() || !Arc::ptr_eq(&p.tree, &tree) {
+                return;
+            }
+            p.durable = Some(fresh.clone());
+            let mut view = fresh;
+            if p.privacy {
+                for row in p
+                    .report
+                    .iter()
+                    .flat_map(|r| &r.things)
+                    .filter(|x| x.kind == ThingKind::Browser)
+                {
+                    let records = row.items.iter().filter(|i| i.tier == Tier::Erase);
+                    let r = Arc::make_mut(&mut view);
+                    if let Some(current) = r.things.iter_mut().find(|b| b.id == row.id) {
+                        current.items.extend(records.cloned());
+                    } else if records.clone().next().is_some() {
+                        let mut x = row.clone();
+                        x.items.retain(|i| i.tier == Tier::Erase);
+                        x.bytes = 0;
+                        x.reclaimable = 0;
+                        r.things.push(x)
+                    }
+                }
+            }
+            p.report = Some(view);
+            if m.scope != ALL && m.scope != id {
+                return;
+            }
+            // Build the expensive merged report, index and hard-link plan outside the state lock.
+            let revision = m.revision;
+            let selected = m.selected.clone();
+            let reports: Vec<_> = m.visible().filter_map(|p| p.report.clone()).collect();
+            drop(m);
+            let projected = merge(&reports);
+            let index = Arc::new(KindIndex::new(projected.as_deref()));
+            let plan = projected
+                .as_ref()
+                .map(|r| Planner::plan(&r.things, &selected))
+                .unwrap_or_default();
+            let mut m = state.lock().unwrap();
+            if token.stopped() {
+                return;
+            }
+            if m.revision == revision && m.selected == selected {
+                m.report = projected;
+                m.index = index;
+                m.cached_plan = plan;
+                m.revision += 1;
+                m.publish();
+            } else {
+                m.project()
+            }
+            drop(m);
+            let _ = app.emit("live-update", ());
+        });
+        if !token.stopped() {
+            let mut m = state.lock().unwrap();
+            if let Some(p) = m.slots.get_mut(&id) {
+                if Arc::ptr_eq(&tree, &p.tree) {
+                    p.live = false;
+                    m.project();
+                }
+            }
+            drop(m);
+            update(&app);
+        }
+    });
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture(root: &str) -> Arc<Report> {
+        let volume = VolumeInfo {
+            id: root.into(),
+            mount_point: root.into(),
+            total: 100,
+            free: 40,
+            used: 60,
+            ..Default::default()
+        };
+        let things = [ThingKind::App, ThingKind::LargeFile, ThingKind::System]
+            .into_iter()
+            .map(|kind| {
+                let id = format!("{kind:?}");
+                Thing {
+                    items: vec![ReclaimItem {
+                        id: format!("{root}{id}"),
+                        ..Default::default()
+                    }],
+                    id,
+                    kind,
+                    bytes: 10,
+                    ..Default::default()
+                }
+            })
+            .collect();
+        Arc::new(Report {
+            volume,
+            volume_id: root.into(),
+            root: root.into(),
+            things,
+            scanned_files: 7,
+            ..Default::default()
+        })
+    }
+    #[test]
+    fn grouping_and_unknown_fallback() {
+        let d = |n| (n, VolumeInfo::default());
+        let g = batches(vec![d(Some(1)), d(Some(2)), d(Some(1))]);
+        assert_eq!(g.iter().map(Vec::len).collect::<Vec<_>>(), [2, 1]);
+        assert_eq!(batches(vec![d(Some(1)), d(None), d(Some(2))]).len(), 1);
+    }
+    #[test]
+    fn combined_categories_and_system_by_drive() {
+        let r = merge(&[fixture("C:\\"), fixture("D:\\")]).unwrap();
+        assert_eq!(r.root, ALL);
+        assert_eq!(
+            (
+                r.volume.total,
+                r.volume.used,
+                r.volume.free,
+                r.scanned_files
+            ),
+            (200, 120, 80, 14)
+        );
+        assert_eq!(r.things.len(), 4);
+        assert_eq!(r.applications, 20);
+        assert_eq!(
+            r.things.iter().map(|x| &x.id).collect::<HashSet<_>>().len(),
+            4
+        );
+        assert_eq!(r.things.iter().filter(|x| x.items.len() == 2).count(), 2);
+    }
+    #[test]
+    fn independent_volumes_keep_selection() {
+        let mut m = AppState::default();
+        for root in ["C:\\", "D:\\"] {
+            m.slots.insert(
+                root.into(),
+                Slot {
+                    report: Some(fixture(root)),
+                    ..Default::default()
+                },
+            );
+            m.selected.insert(format!("{root}App"));
+        }
+        for scope in ["C:\\", "D:\\", ALL] {
+            m.scope = scope.into();
+            m.project();
+            assert_eq!(m.selected.len(), 2);
+            assert_eq!(m.report.as_ref().unwrap().root, scope);
+        }
+        m.slots.remove("D:\\");
+        m.project();
+        assert_eq!(m.selected, HashSet::from(["C:\\App".into()]));
+    }
+    #[test]
+    fn scoped_routes_and_busy_exit() {
+        let mut m = AppState {
+            scope: ALL.into(),
+            phase: ScanPhase::Loading,
+            run: Some(Default::default()),
+            ..Default::default()
+        };
+        for root in ["C:\\", "D:\\"] {
+            m.slots.insert(
+                root.into(),
+                Slot {
+                    report: Some(fixture(root)),
+                    progress: (3, 20),
+                    ..Default::default()
+                },
+            );
+        }
+        assert_eq!(
+            m.progress(),
+            ScanPhase::Scanning {
+                files: 6,
+                bytes: 40
+            }
+        );
+        assert!(m.route("D:\\test").is_some());
+        m.scope = "C:\\".into();
+        assert!(m.route("D:\\test").is_none());
+        assert!(m.route("C:\\test").is_some());
+        m.stop();
+        assert!(m.cancel.stopped() && m.slots.values().all(|p| p.cancel.stopped()));
+    }
+}

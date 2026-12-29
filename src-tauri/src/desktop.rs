@@ -9,6 +9,9 @@ pub async fn open_main(app: AppHandle) -> Result<(), String> {
     show_main(app)
 }
 fn show_main(app: AppHandle) -> Result<(), String> {
+    if EXITING.load(SeqCst) {
+        return Ok(());
+    }
     let w = if let Some(w) = app.get_webview_window("main") {
         w
     } else {
@@ -80,10 +83,13 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                     rescan_current_sync(app.clone(), app.state())
                 });
             }
-            "exit" => a.exit(0),
+            "exit" => request_exit(a),
             _ => (),
         })
         .on_tray_icon_event(|tray, e| {
+            if EXITING.load(SeqCst) {
+                return;
+            }
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
                 button_state: MouseButtonState::Up,
@@ -95,30 +101,42 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             }
         })
         .build(app)?;
+    drop(tray);
     let a = app.handle().clone();
     thread::spawn(move || devices(a));
     let a = app.handle().clone();
     thread::spawn(move || {
-        if !a.state::<Shared>().lock().unwrap().demo {
-            if let Ok(r) = ReportStore::open().and_then(|db| db.latest()) {
-                if volume::current(&r.root)
-                    .is_ok_and(|v| v.id == r.volume_id && v.mount_point == r.root)
-                {
-                    let _ = start_scan_sync(a.clone(), a.state(), r.root);
-                }
+        let settings = {
+            let state = a.state::<Shared>();
+            let m = state.lock().unwrap();
+            if m.demo {
+                return;
             }
+            m.settings.clone()
+        };
+        if settings.auto_scan {
+            let ids = if settings.selected_volumes.is_empty() {
+                volume::list()
+                    .into_iter()
+                    .filter(|v| v.is_system)
+                    .map(|v| v.id)
+                    .collect()
+            } else {
+                settings.selected_volumes
+            };
+            let _ = begin(a.clone(), ids, true, true);
         }
         let mut last_day = disk_core::store::today();
-        loop {
+        while !TRAY_STOP.load(SeqCst) {
             let day = disk_core::store::today();
             if day != last_day {
                 let snapshots = {
                     let state = a.state::<Shared>();
                     let m = state.lock().unwrap();
-                    std::iter::once(&*m)
-                        .chain(m.parked.values())
-                        .filter(|slot| !slot.demo && slot.live == LiveState::Live && !slot.busy())
-                        .filter_map(|slot| slot.report.clone())
+                    m.slots
+                        .values()
+                        .filter(|p| p.live)
+                        .filter_map(|p| p.durable.clone())
                         .collect::<Vec<_>>()
                 };
                 for r in snapshots {
@@ -128,31 +146,34 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 }
                 last_day = day;
             }
-            let (root, live, demo) = {
+            let info = {
                 let state = a.state::<Shared>();
-                let m = state.lock().unwrap();
-                (
-                    m.report
-                        .as_ref()
-                        .map(|r| r.root.clone())
-                        .unwrap_or_default(),
-                    m.live.clone(),
-                    m.demo,
-                )
+                let info = state
+                    .try_lock()
+                    .ok()
+                    .and_then(|m| m.report.as_ref().map(|r| (r.volume.free, m.live.clone())));
+                info
             };
-            if let Ok(v) = if demo {
-                Ok(DemoData::report().volume)
-            } else {
-                volume::current(&root)
-            } {
-                let _ = tray.set_tooltip(Some(format!(
-                    "SuckYourDisk · {} {:.1} GiB 可用 · {:?}",
-                    v.mount_point,
-                    v.free as f64 / 1073741824.,
-                    live
-                )));
+            if let Some((free, live)) = info {
+                let app = a.clone();
+                let _ = a.run_on_main_thread(move || {
+                    if !TRAY_STOP.load(SeqCst) {
+                        if let Some(icon) = app.tray_by_id("disk") {
+                            let _ = icon.set_tooltip(Some(format!(
+                                "SuckYourDisk · {:.1} GiB 可用 · {:?}",
+                                free as f64 / 1073741824.,
+                                live
+                            )));
+                        }
+                    }
+                });
             }
-            thread::sleep(std::time::Duration::from_secs(5));
+            for _ in 0..50 {
+                if TRAY_STOP.load(SeqCst) {
+                    return;
+                }
+                thread::sleep(std::time::Duration::from_millis(100));
+            }
         }
     });
     Ok(())
@@ -162,7 +183,12 @@ use windows_sys::Win32::{
 };
 static APP: std::sync::OnceLock<AppHandle> = std::sync::OnceLock::new();
 unsafe extern "system" fn procedure(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    if msg == WM_DEVICECHANGE && matches!(w, 0x8000 | 0x8004) {
+    if msg == WM_DESTROY {
+        DEVICES_HWND.store(std::ptr::null_mut(), SeqCst);
+        PostQuitMessage(0);
+        return 0;
+    }
+    if !TRAY_STOP.load(SeqCst) && msg == WM_DEVICECHANGE && matches!(w, 0x8000 | 0x8004) {
         if let Some(a) = APP.get() {
             let a = a.clone();
             thread::spawn(move || {
@@ -173,32 +199,21 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
                 if m.demo {
                     return;
                 }
-                let present = |m: &Model| {
-                    m.report.as_ref().is_none_or(|r| {
-                        volumes
-                            .iter()
-                            .any(|v| v.id == r.volume_id && v.mount_point == r.volume.mount_point)
-                    })
-                };
-                m.parked.retain(|_, p| {
-                    if present(p) {
-                        true
-                    } else {
-                        p.cancel.stop();
-                        false
+                m.slots.retain(|id, p| {
+                    let present = volumes.iter().any(|v| {
+                        &v.id == id && p.report.as_ref().is_none_or(|r| v.mount_point == r.root)
+                    });
+                    if !present {
+                        p.cancel.stop()
                     }
+                    present
                 });
-                if !present(&m) && !m.busy() {
-                    m.cancel.stop();
-                    m.report = None;
-                    m.changed();
-                    m.publish();
-                    m.selected.clear();
-                    m.tree = Default::default();
-                    m.live = LiveState::Off;
-                    drop(m);
-                    update(&a)
+                if !m.slots.contains_key(&m.scope) {
+                    m.scope = ALL.into()
                 }
+                m.project();
+                drop(m);
+                update(&a);
             });
         }
     }
@@ -236,9 +251,27 @@ fn devices(a: AppHandle) {
         if h.is_null() {
             return;
         }
+        DEVICES_HWND.store(h, SeqCst);
+        if TRAY_STOP.load(SeqCst) {
+            DestroyWindow(h);
+            return;
+        }
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, null, 0, 0) > 0 {
             DispatchMessageW(&msg);
+        }
+    }
+}
+
+static TRAY_STOP: AtomicBool = AtomicBool::new(false);
+static DEVICES_HWND: std::sync::atomic::AtomicPtr<std::ffi::c_void> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+pub fn stop() {
+    TRAY_STOP.store(true, SeqCst);
+    let h = DEVICES_HWND.load(SeqCst);
+    if !h.is_null() {
+        unsafe {
+            PostMessageW(h, WM_CLOSE, 0, 0);
         }
     }
 }

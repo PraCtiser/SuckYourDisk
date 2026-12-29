@@ -83,34 +83,6 @@ function TrayPanel({
     </div>
   )
 }
-function ExternalDiskView({
-  header,
-  children,
-  map,
-  view,
-  t,
-}: {
-  header: React.ReactNode
-  children: React.ReactNode
-  map: React.ReactNode
-  view: string
-  t: Lang
-}) {
-  const [mapped, toggle] = useState(false)
-  return (
-    <div data-volume={view}>
-      {header}
-      <div className="segments">
-        {[t('可以清理', 'Reclaim'), t('方块图', 'Disk map')].map((label, i) => (
-          <button key={i} className={mapped === !!i ? 'on' : ''} onClick={() => toggle(!!i)}>
-            {label}
-          </button>
-        ))}
-      </div>
-      {mapped ? map : children}
-    </div>
-  )
-}
 
 const selectionCommands = new Set([
   'toggle_selection',
@@ -157,13 +129,17 @@ function App() {
     [error, fail] = useState(''),
     [system, dark] = useState(pref.matches),
     [settings, configure] = useState({
+      autoScan: false,
+      selectedVolumes: [] as string[],
       autoUpdate: true,
       theme: '',
       language: '',
       closeToTrayDestroyWebview: true,
     }),
     [helper, service] = useState<boolean>(),
-    [external, disk] = useState<Volume>()
+    [choosing, choose] = useState(false),
+    [picked, pick] = useState<string[]>()
+  const lastReport = useRef<Pick<Model, 'revision' | 'scope' | 'report'> | undefined>(undefined)
   useEffect(() => {
     if (modal === 'settings') invoke<{ running: boolean }>('helper_status').then((x) => service(x.running))
   }, [modal])
@@ -185,8 +161,17 @@ function App() {
           return
         }
         if (cmd !== 'get_state') await invoke(cmd, args)
-        if (!['update_settings', 'reveal_in_explorer', 'scan_browser_privacy'].includes(cmd))
-          set(await invoke<Model>('get_state'))
+        if (!['update_settings', 'reveal_in_explorer', 'scan_browser_privacy'].includes(cmd)) {
+          const state = await invoke<Model>('get_state')
+          const prev = lastReport.current
+          state.report = !state.hasReport
+            ? null
+            : prev && prev.revision === state.revision && prev.scope === state.scope
+              ? prev.report
+              : await invoke<Model['report']>('get_volume_report', { id: state.scope })
+          lastReport.current = state
+          set(state)
+        }
       })
       .catch((e) => fail(String(e)))
     pending.current = next
@@ -212,19 +197,7 @@ function App() {
       pref.removeEventListener('change', listener)
     }
   }, [])
-  useEffect(() => {
-    if (external && page === 10 && !volumes.some((v) => v.id === external.id)) {
-      disk(undefined)
-      nav(-1)
-    }
-  }, [volumes])
-  useEffect(() => {
-    const v = m?.report?.volume
-    if (v && !v.isSystem && page === -1 && volumes.some((d) => d.id === v.id)) {
-      disk(v)
-      nav(10)
-    }
-  }, [m?.report?.volume.id, volumes])
+
   useEffect(() => {
     if (!m) return
     const load = () => invoke<Volume[]>('list_volumes').then(disks)
@@ -247,13 +220,13 @@ function App() {
         e.preventDefault()
         if (!m?.run) {
           if (e.key === ',') show('settings')
-          else act('rescan_current')
+          else if (m?.hasReport && m.phase === 'idle') act('rescan_current')
         }
       }
     }
     window.addEventListener('keydown', key)
     return () => window.removeEventListener('keydown', key)
-  }, [m?.run])
+  }, [m?.run, m?.hasReport, m?.phase])
   function go(i: number) {
     nav(i)
     fold(false)
@@ -273,13 +246,12 @@ function App() {
   const q = input ? term : ''
   const selectedSet = useMemo(() => new Set(m?.selected), [m?.selected])
   const report = m?.report
-  const { thingsByKind, totals, reclaimByKind, browsers, records, externalRows } = useMemo(() => {
+  const { thingsByKind, totals, reclaimByKind, browsers, records } = useMemo(() => {
     const thingsByKind = kinds.map(() => [] as Thing[])
     const totals = kinds.map(() => 0),
       reclaimByKind = kinds.map(() => 0)
-    const externalRows: Thing[] = []
+
     for (const x of report?.things || []) {
-      if (x.items.length) externalRows.push(x)
       const i = kinds.indexOf(x.kind)
       if (i < 0) continue
       thingsByKind[i].push(x)
@@ -295,7 +267,6 @@ function App() {
       reclaimByKind,
       browsers,
       records,
-      externalRows,
     }
   }, [report])
   const rows = useMemo(
@@ -306,7 +277,7 @@ function App() {
             (x) =>
               x.path.toLowerCase().includes(q) ||
               x.title.toLowerCase().includes(q) ||
-              x.items.some((i) => i.label.toLowerCase().includes(q)),
+              x.items.some((i) => i.label.toLowerCase().includes(q) || i.path.toLowerCase().includes(q)),
           ) || [],
     [page, q, thingsByKind, report],
   )
@@ -374,12 +345,30 @@ function App() {
     if (i === 4) return a.flatMap((x) => x.items).length + t(' 个文件', ' files')
     return t('占用 ', 'Used ') + fmt(totals[i])
   }
-  const title = page === -1 ? t('概览', 'Overview') : page === 10 ? external?.mountPoint : titles[page]
+  const title = page === -1 ? t('概览', 'Overview') : titles[page]
   const v = r?.volume,
     overview = page === -1 && !q
-  const scan = async (path: string) => {
-    await act('start_scan', { path })
+  const ids = volumes
+    .filter((d) =>
+      picked
+        ? picked.includes(d.id)
+        : settings.selectedVolumes.length
+          ? settings.selectedVolumes.includes(d.id)
+          : d.isSystem,
+    )
+    .map((d) => d.id)
+  const start = async () => {
+    const next = { ...settings, selectedVolumes: ids }
+    configure(next)
+    await act('update_settings', { settings: next })
+    choose(false)
     go(-1)
+    await act('start_scan', { ids })
+  }
+  const scope = (id: string) => {
+    choose(false)
+    fold(false)
+    act('set_scope', { id })
   }
   const selectedList = expand && <SelectedList items={plan.items} act={act} />
   const overviewButton = (
@@ -387,9 +376,8 @@ function App() {
       disabled={scanning}
       className={page === -1 ? 'active' : ''}
       onClick={() => {
-        if (v && !v.isSystem) {
-          scan('')
-        } else go(-1)
+        choose(false)
+        go(-1)
       }}
     >
       <PieChart />
@@ -494,24 +482,18 @@ function App() {
                   </div>
                 )
               })}
-              <h4>{t('其他磁盘', 'Other Disks')}</h4>
-              {volumes
-                .filter((d) => !d.isSystem)
-                .map((d) => (
-                  <button
-                    key={d.id}
-                    disabled={scanning}
-                    className={page === 10 && external?.id === d.id ? 'active' : ''}
-                    onClick={() => {
-                      disk(d)
-                      go(10)
-                      act('start_scan', { path: d.mountPoint })
-                    }}
-                  >
-                    <HardDrive />
-                    {d.mountPoint} {d.name}
-                  </button>
-                ))}
+              {!demo && r && (
+                <button
+                  disabled={scanning}
+                  onClick={() => {
+                    choose(true)
+                    go(-1)
+                  }}
+                >
+                  <HardDrive />
+                  {t('选择分区', 'Choose drives')}
+                </button>
+              )}
             </div>
             <button onClick={() => show('settings')}>
               <Settings />
@@ -523,6 +505,22 @@ function App() {
           <main>
             <header>
               <h3>{title}</h3>
+              {!demo && m.volumes.length > 1 && (
+                <div className="segments scopes">
+                  {[{ id: '__all__', mountPoint: t('全部', 'All') }, ...m.volumes.map((x) => x.volume)].map(
+                    (d) => (
+                      <button
+                        key={d.id}
+                        disabled={scanning}
+                        className={m.scope === d.id ? 'on' : ''}
+                        onClick={() => scope(d.id)}
+                      >
+                        {d.mountPoint}
+                      </button>
+                    ),
+                  )}
+                </div>
+              )}
               <div className="search">
                 <Search size={16} />
                 <input
@@ -531,62 +529,33 @@ function App() {
                   onChange={(e) => search(e.target.value)}
                 />
               </div>
-              <button title="Ctrl+R" disabled={scanning} onClick={() => act('rescan_current')}>
-                <RefreshCw size={15} className={scanning ? 'animate-spin' : ''} />
-                {t('重新扫描', 'Rescan')}
-              </button>
+              {scanning ? (
+                <button onClick={() => act('cancel_scan')}>{t('取消分析', 'Cancel scan')}</button>
+              ) : (
+                r &&
+                !demo && (
+                  <button title="Ctrl+R" onClick={() => act('rescan_current')}>
+                    <RefreshCw size={15} className={scanning ? 'animate-spin' : ''} />
+                    {t('重新扫描', 'Rescan')}
+                  </button>
+                )
+              )}
             </header>
             <section ref={scroller} className="body">
-              {page === 10 && external && !q ? (
-                r && v?.id === external.id ? (
-                  <ExternalDiskView
-                    key={v.id}
-                    view={v.id}
-                    t={t}
-                    header={
-                      <>
-                        <div className="flex justify-between items-end">
-                          <div>
-                            <small>
-                              {v.name} · {t('可以腾出', 'Reclaimable')}
-                            </small>
-                            <BigNumber value={reclaimByKind.reduce((n, x) => n + x, 0)} />
-                          </div>
-                          <div className="text-right">
-                            {fmt(v.free)} / {fmt(v.total)}
-                            <small>
-                              {v.fsType} · {status}
-                            </small>
-                          </div>
-                        </div>
-                        {breakdown}
-                      </>
-                    }
-                    map={<TreemapView root={r.root} revision={m.revision} {...{ palette, t, act, demo }} />}
-                  >
-                    <Rows rows={externalRows} selected={selectedSet} {...{ t, act, demo }} />
-                    {!externalRows.length && <div className="card">{t('未发现匹配项', 'No matches')}</div>}
-                  </ExternalDiskView>
-                ) : (
-                  <div className="center">
-                    <HardDrive size={44} />
-                    <BigNumber value={progress?.bytes || 0} />
-                    <p>{status}</p>
-                    {!scanning && (
-                      <button onClick={() => act('start_scan', { path: external.mountPoint })}>
-                        {t('扫描磁盘', 'Scan drive')}
-                      </button>
-                    )}
-                  </div>
-                )
-              ) : !r || !v ? (
+              {scanning && r && (
+                <div className="notice">
+                  <RefreshCw className="animate-spin" size={16} />
+                  {status}
+                </div>
+              )}
+              {!r || !v || choosing ? (
                 <div className="center">
                   <ScanLine size={76} color={palette[0]} />
                   <h1>{t('看看空间都去哪了', 'See where your space goes')}</h1>
                   <p>
                     {t(
-                      '扫描系统盘，识别可以清理的内容。未经确认不会删除任何文件。',
-                      'Scan your system drive. Nothing is deleted without confirmation.',
+                      '选择一个或多个分区。未经确认不会删除任何文件。',
+                      'Select one or more drives. Nothing is deleted without confirmation.',
                     )}
                   </p>
                   {scanning ? (
@@ -595,9 +564,33 @@ function App() {
                       <p>{status}</p>
                     </>
                   ) : (
-                    <button className="primary" onClick={() => scan('')}>
-                      {t('开始扫描', 'Start scan')}
-                    </button>
+                    <>
+                      <div className="driveGrid">
+                        {volumes.map((d) => (
+                          <label key={d.id} className="card drive">
+                            <input
+                              type="checkbox"
+                              checked={ids.includes(d.id)}
+                              onChange={(e) =>
+                                pick(e.target.checked ? [...ids, d.id] : ids.filter((id) => id !== d.id))
+                              }
+                            />
+                            <span>
+                              <b>
+                                {d.mountPoint} {d.name}
+                              </b>
+                              <small>
+                                {d.fsType} · {fmt(d.free)} {t('可用', 'free')} / {fmt(d.total)}
+                              </small>
+                            </span>
+                          </label>
+                        ))}
+                      </div>
+                      <button className="primary" disabled={!ids.length} onClick={start}>
+                        {t('开始分析', 'Start analysis')} · {ids.length}
+                      </button>
+                      {r && <button onClick={() => choose(false)}>{t('返回', 'Back')}</button>}
+                    </>
                   )}
                 </div>
               ) : overview ? (
@@ -605,7 +598,8 @@ function App() {
                   <div className="flex justify-between items-end">
                     <div>
                       <small>
-                        {v.name} {v.mountPoint} · {t('可用空间', 'Available')}
+                        {v.id === '__all__' ? t('全部分区', 'All drives') : v.name + ' ' + v.mountPoint} ·{' '}
+                        {t('可用空间', 'Available')}
                       </small>
                       <BigNumber value={v.free} />
                     </div>
@@ -620,7 +614,9 @@ function App() {
                     <ShieldCheck size={17} />
                     {demo
                       ? t('演示模式 · 不会操作真实文件', 'Demo · No real files changed')
-                      : r.engine +
+                      : (v.id === '__all__'
+                          ? Array.from(new Set(m.volumes.map((x) => x.engine))).join(' / ')
+                          : r.engine) +
                         ' · ' +
                         t('无法访问的目录', 'Inaccessible directories') +
                         ' ' +
@@ -648,6 +644,31 @@ function App() {
                     </div>
                     {selectedList}
                   </div>
+                  {v.id === '__all__' && (
+                    <div className="driveGrid">
+                      {m.volumes.map(({ volume: d, files, live, engine }) => (
+                        <button
+                          className="card drive"
+                          disabled={scanning}
+                          key={d.id}
+                          onClick={() => scope(d.id)}
+                        >
+                          <HardDrive />
+                          <span>
+                            <b>
+                              {d.mountPoint} {d.name}
+                            </b>
+                            <small>
+                              {fmt(d.used)} / {fmt(d.total)} · {files.toLocaleString()} {t('个文件', 'files')}
+                            </small>
+                            <small>
+                              {engine} · {live ? t('实时更新', 'Live') : t('离线', 'Offline')}
+                            </small>
+                          </span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
                   <div className="gridCards">
                     {names.slice(0, 8).map((name, i) => {
                       const Icon = icons[i]
@@ -749,10 +770,16 @@ function App() {
                   {...{ palette, t, act, demo }}
                 />
               ) : (
-                <TimelineView key={r.root} t={t} names={names} palette={palette} demo={demo} />
+                <TimelineView
+                  key={[r.root, ...m.volumes.map((x) => x.volume.id)].join('|')}
+                  t={t}
+                  names={names}
+                  palette={palette}
+                  demo={demo}
+                />
               )}
             </section>
-            {!overview && (page !== 10 || external?.id === v?.id) && plan.items.length > 0 && (
+            {!overview && !choosing && plan.items.length > 0 && (
               <div className="glass float">
                 {selectedList}
                 <div className="flex items-center justify-between">
@@ -784,6 +811,18 @@ function App() {
                 {modal === 'settings' ? (
                   <>
                     <h2>{t('设置', 'Settings')}</h2>
+                    <label>
+                      <input
+                        type="checkbox"
+                        checked={settings.autoScan}
+                        onChange={(e) => {
+                          const next = { ...settings, autoScan: e.target.checked }
+                          configure(next)
+                          act('update_settings', { settings: next })
+                        }}
+                      />
+                      {t('启动时自动扫描', 'Scan automatically at startup')}
+                    </label>
                     <label>
                       <input
                         type="checkbox"

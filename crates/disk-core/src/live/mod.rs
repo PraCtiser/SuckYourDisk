@@ -139,15 +139,24 @@ impl Schedule {
 }
 impl LiveIndex {
     pub fn run(tree: Arc<RwLock<ScanTree>>, cancel: CancelToken, notify: impl Fn()) {
-        Self::watch(tree, cancel, false, |_| notify())
+        Self::watch(tree, cancel, false, None, |_| notify())
     }
     pub fn run_throttled(tree: Arc<RwLock<ScanTree>>, cancel: CancelToken, notify: impl Fn(bool)) {
-        Self::watch(tree, cancel, true, notify)
+        Self::watch(tree, cancel, true, None, notify)
+    }
+    pub fn run_tracked(
+        tree: Arc<RwLock<ScanTree>>,
+        cancel: CancelToken,
+        dirty: Arc<std::sync::atomic::AtomicBool>,
+        notify: impl Fn(bool),
+    ) {
+        Self::watch(tree, cancel, true, Some(dirty), notify)
     }
     fn watch(
         tree: Arc<RwLock<ScanTree>>,
         cancel: CancelToken,
         throttle: bool,
+        dirty: Option<Arc<std::sync::atomic::AtomicBool>>,
         notify: impl Fn(bool),
     ) {
         let now = Instant::now();
@@ -211,6 +220,9 @@ impl LiveIndex {
                                 }
                                 if throttle {
                                     timing.dirty = true;
+                                    if let Some(d) = &dirty {
+                                        d.store(true, std::sync::atomic::Ordering::SeqCst)
+                                    }
                                     timing.unsaved = true
                                 } else {
                                     notify(true)
@@ -273,6 +285,9 @@ impl LiveIndex {
                 if changed {
                     if throttle {
                         timing.dirty = true;
+                        if let Some(d) = &dirty {
+                            d.store(true, std::sync::atomic::Ordering::SeqCst)
+                        }
                         timing.unsaved = true
                     } else {
                         notify(true)

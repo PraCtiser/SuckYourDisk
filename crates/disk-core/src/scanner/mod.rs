@@ -19,6 +19,7 @@ pub fn scan_best(
             return Ok(tree);
         }
     }
+    anyhow::ensure!(!c.stopped(), "Cancelled");
     walker::scan(root, id, c, notify, &[])
 }
 pub fn try_mft(
@@ -32,10 +33,14 @@ pub fn try_mft(
         .map(|i| (i, Engine::MftDirect))
         .or_else(|_| {
             anyhow::ensure!(!c.stopped());
-            match HelperClient::call(Request::ScanMft {
-                mount_point: root.into(),
-                volume_id: id.into(),
-            })? {
+            match HelperClient::cancellable(
+                PIPE,
+                Request::ScanMft {
+                    mount_point: root.into(),
+                    volume_id: id.into(),
+                },
+                c,
+            )? {
                 Response::Mft(i) => Ok((i, Engine::MftHelper)),
                 _ => anyhow::bail!("Unavailable"),
             }

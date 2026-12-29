@@ -88,6 +88,9 @@ export type Run = {
   freed: number
 }
 export type Model = {
+  scope: string
+  hasReport: boolean
+  volumes: { volume: Volume; files: number; live: boolean; engine: string }[]
   privacyScanned: boolean
   demo: boolean
   live: string

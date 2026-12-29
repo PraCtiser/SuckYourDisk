@@ -142,7 +142,7 @@ export function TreemapView({
       <div className="flex gap-1 overflow-auto">
         {trail.map((p, i) => (
           <button key={p} onClick={() => go(trail.slice(0, i + 1))}>
-            {i ? '› ' + p.split('\\').at(-1) : p}
+            {p === '__all__' ? t('全部', 'All') : i ? '› ' + (p.split('\\').at(-1) || p) : p}
           </button>
         ))}
       </div>

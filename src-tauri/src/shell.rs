@@ -87,9 +87,9 @@ use std::{
 };
 use tauri::UriSchemeResponder;
 type Access = (Arc<KindIndex>, Arc<RwLock<ScanTree>>);
-static ACCESS: RwLock<Option<Access>> = RwLock::new(None);
+static ACCESS: RwLock<Vec<(String, Access)>> = RwLock::new(Vec::new());
 static CACHE: Mutex<VecDeque<(String, Vec<u8>)>> = Mutex::new(VecDeque::new());
-pub(super) fn publish(access: Option<Access>) {
+pub(super) fn publish(access: Vec<(String, Access)>) {
     let mut current = ACCESS.write().unwrap();
     *current = access;
     CACHE.lock().unwrap().clear();
@@ -119,8 +119,8 @@ fn workers() -> mpsc::SyncSender<Job> {
                 ACCESS
                     .read()
                     .unwrap()
-                    .as_ref()
-                    .is_some_and(|(i, _)| Arc::ptr_eq(i, &index))
+                    .iter()
+                    .any(|(_, (i, t))| Arc::ptr_eq(i, &index) && Arc::ptr_eq(t, &tree))
             };
             if !valid()
                 || (!index.items.contains_key(&path) && tree.read().unwrap().find(&path).is_none())
@@ -131,8 +131,8 @@ fn workers() -> mpsc::SyncSender<Job> {
             let data = image(&path);
             let current = ACCESS.read().unwrap();
             if !current
-                .as_ref()
-                .is_some_and(|(i, _)| Arc::ptr_eq(i, &index))
+                .iter()
+                .any(|(_, (i, t))| Arc::ptr_eq(i, &index) && Arc::ptr_eq(t, &tree))
             {
                 drop(current);
                 respond(res, None);
@@ -157,7 +157,11 @@ pub fn request(path: String, res: UriSchemeResponder) {
         return respond(res, None);
     }
     let current = ACCESS.read().unwrap();
-    let Some(access) = current.clone() else {
+    let Some(access) = current
+        .iter()
+        .find(|(root, _)| std::path::Path::new(&path).starts_with(root))
+        .map(|(_, a)| a.clone())
+    else {
         drop(current);
         return respond(res, None);
     };
