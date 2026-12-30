@@ -53,7 +53,7 @@ data!(VolumeInfo {
     is_removable: bool,
     is_system: bool
 });
-data!(Report{engine:Engine,created_at:i64,volume_id:String,volume:VolumeInfo,things:Vec<Thing>,user_files:u64,applications:u64,scanned_files:u64,scanned_bytes:u64,denied_dirs:u64,root:String});
+data!(Report{engine:Engine,created_at:i64,volume_id:String,volume:VolumeInfo,things:Vec<Thing>,user_files:u64,applications:u64,scanned_files:u64,logical_bytes:u64,scanned_bytes:u64,denied_dirs:u64,root:String});
 data!(CleanPlan{items:Vec<ReclaimItem>,estimate:u64});
 data!(CleanRow {
     item: ReclaimItem,

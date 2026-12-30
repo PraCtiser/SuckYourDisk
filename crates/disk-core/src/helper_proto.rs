@@ -107,12 +107,34 @@ impl HelperClient {
             _ => 2,
         };
         let name = name.to_owned();
-        let (tx, rx) = std::sync::mpsc::channel();
-        let worker = std::thread::spawn(move || {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        ensure!(!c.stopped(), "Cancelled");
+        let stop = CancelToken::default();
+        let aborted = stop.clone();
+        // A driver may ignore cancellation. Keep even those workers within a fixed bound.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+        struct Permit;
+        impl Drop for Permit {
+            fn drop(&mut self) {
+                ACTIVE.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        ensure!(
+            ACTIVE
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| (n < 16)
+                    .then_some(n + 1))
+                .is_ok(),
+            "Helper busy"
+        );
+        let permit = Permit;
+        let worker = std::thread::Builder::new().spawn(move || {
+            let _permit = permit;
             let _ = tx.send((|| {
                 let mut f = unsafe {
                     let mut retries = 8;
                     loop {
+                        ensure!(!aborted.stopped(), "Cancelled");
                         let h = CreateFileW(
                             volume::wide(&name).as_ptr(),
                             FILE_READ_DATA | FILE_WRITE_DATA,
@@ -129,7 +151,7 @@ impl HelperClient {
                                 && retries > 0
                             {
                                 retries -= 1;
-                                std::thread::sleep(std::time::Duration::from_millis(60));
+                                let _ = aborted.cancelled().recv_timeout(Duration::from_millis(60));
                                 continue;
                             }
                             return Err(e.into());
@@ -137,28 +159,33 @@ impl HelperClient {
                         break File::from_raw_handle(h);
                     }
                 };
+                ensure!(!aborted.stopped(), "Cancelled");
                 send(&mut f, &req)?;
+                ensure!(!aborted.stopped(), "Cancelled");
                 receive(&mut f, max)
             })());
-        });
+        })?;
         use std::os::windows::io::AsRawHandle;
-        let start = std::time::Instant::now();
-        loop {
-            match rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(v) => return v,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout)
-                    if !c.stopped() && start.elapsed() < Duration::from_secs(timeout) =>
-                {
-                    continue
-                }
-                Err(e) => {
-                    unsafe {
-                        windows_sys::Win32::System::IO::CancelSynchronousIo(worker.as_raw_handle());
-                    }
-                    return Err(e.into());
-                }
+        let reason = crossbeam_channel::select! {
+           recv(rx)->reply=>{let _=worker.join();return reply?;},
+           recv(c.cancelled())->_=>"Cancelled",
+           default(Duration::from_secs(timeout))=>"Helper timed out",
+        };
+        stop.stop();
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        while !worker.is_finished() {
+            if std::time::Instant::now() >= deadline {
+                anyhow::bail!("Helper cancellation timed out")
+            }
+            unsafe {
+                windows_sys::Win32::System::IO::CancelSynchronousIo(worker.as_raw_handle());
+            }
+            if rx.recv_timeout(Duration::from_millis(5)).is_ok() {
+                break;
             }
         }
+        let _ = worker.join();
+        anyhow::bail!(reason)
     }
     pub fn status() -> serde_json::Value {
         match Self::call(Request::Status) {

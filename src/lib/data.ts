@@ -79,6 +79,7 @@ export type Report = {
   volume: Volume
   things: Thing[]
   deniedDirs: number
+  logicalBytes: number
   scannedFiles: number
   userFiles: number
 }

@@ -58,23 +58,51 @@ CREATE TABLE IF NOT EXISTS journal(stamp INTEGER,path TEXT,data TEXT);")?;
             std::process::id(),
             NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         );
-        let tmp = self.1.join(format!("{temp}.tmp"));
+        let key = format!(
+            "{temp}-{}",
+            chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+        );
+        struct Pending(Vec<PathBuf>);
+        impl Drop for Pending {
+            fn drop(&mut self) {
+                for p in &self.0 {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+        let mut pending = Pending(vec![
+            self.1.join(format!("{key}.idx")),
+            self.1.join(format!("{key}.json")),
+        ]);
+        let tmp = pending.0[0].clone();
         t.save_to_file(&tmp)?;
-        let idx = tmp;
-        let tmp = self.1.join(format!("{temp}.json.tmp"));
+        let tmp = pending.0[1].clone();
         std::fs::write(&tmp, serde_json::to_vec(r)?)?;
         let tx = rusqlite::Transaction::new_unchecked(
             &self.0,
             rusqlite::TransactionBehavior::Immediate,
         )?;
-        std::fs::rename(idx, self.1.join(format!("{key}.idx")))?;
-        std::fs::rename(tmp, self.1.join(format!("{key}.json")))?;
+        use rusqlite::OptionalExtension;
+        let prev: Option<String> = tx
+            .query_row("SELECT cache FROM history WHERE id=?", [id], |r| r.get(0))
+            .optional()?;
         tx.execute(
             "REPLACE INTO history VALUES(?,?,?)",
             params![id, stamp, key],
         )?;
         Self::snapshot_day(&tx, r, &day)?;
         tx.commit()?;
+        pending.0.clear();
+        if let Some(old) = prev.filter(|x| {
+            x.starts_with("report-")
+                && x.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+                && x != &key
+        }) {
+            for ext in ["idx", "json"] {
+                let _ = std::fs::remove_file(self.1.join(format!("{old}.{ext}")));
+            }
+        }
         Ok(())
     }
     /// Roll a still-live index into a new local day without rewriting the tree.

@@ -35,7 +35,7 @@ export function UpdateCard({
 }) {
   return (
     <div className="update">
-      SuckYourDisk · v{info?.current || '0.1.1'}
+      SuckYourDisk · v{info?.current || '0.1.2'}
       {!demo && info?.newer && (
         <>
           <p>

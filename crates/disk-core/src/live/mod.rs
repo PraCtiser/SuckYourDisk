@@ -28,7 +28,7 @@ fn graft(tree: &mut ScanTree, from: &mut ScanTree, i: usize, parent: usize) {
         graft(tree, from, j, id)
     }
 }
-fn patch(t: &mut ScanTree, id: usize, mut fresh: ScanTree, keep: &[String]) {
+fn patch(t: &mut ScanTree, id: usize, mut fresh: ScanTree, keep: &HashMap<String, u64>) {
     let mut ancestor = Some(id);
     while let Some(i) = ancestor {
         t.accounting.get_mut().unwrap().remove(&i);
@@ -41,17 +41,16 @@ fn patch(t: &mut ScanTree, id: usize, mut fresh: ScanTree, keep: &[String]) {
         .denied
         .saturating_sub((old.flags & SM_F_DENIED != 0) as u64)
         + (root.flags & SM_F_DENIED != 0) as u64;
-    let keep: HashSet<_> = keep.iter().collect();
     let available: HashSet<_> = kids
         .iter()
         .map(|j| &fresh.nodes[*j])
         .filter(|n| n.dir && n.flags & SM_F_DATALESS == 0)
-        .map(|n| &n.name)
+        .map(|n| (&n.name, n.directory_id))
         .collect();
     let mut retained = HashMap::new();
     for j in old.children.drain(..) {
         let n = &t.nodes[j];
-        if n.dir && keep.contains(&n.name) && available.contains(&n.name) {
+        if n.dir && keep.contains_key(&n.name) && available.contains(&(&n.name, n.directory_id)) {
             retained.insert(n.name.clone(), j);
         } else {
             discard(t, j)
@@ -80,13 +79,16 @@ fn patch(t: &mut ScanTree, id: usize, mut fresh: ScanTree, keep: &[String]) {
         }
     }
 }
-fn retained(t: &ScanTree, i: usize, full: bool) -> Vec<String> {
+fn retained(t: &ScanTree, i: usize, full: bool) -> HashMap<String, u64> {
+    if full {
+        return HashMap::new();
+    }
     t.children(i)
         .iter()
         .map(|j| &t.nodes[*j])
-        .filter(|n| !full && n.dir && n.flags & SM_F_DATALESS == 0)
-        .map(|n| n.name.clone())
-        .collect::<Vec<_>>()
+        .filter(|n| n.dir && n.flags & SM_F_DATALESS == 0)
+        .filter_map(|n| Some((n.name.clone(), n.directory_id?)))
+        .collect()
 }
 
 fn schedule(t: &ScanTree, queue: &mut HashMap<String, (Instant, bool)>, path: &Path, full: bool) {
@@ -164,7 +166,9 @@ impl LiveIndex {
             report: now,
             save: now,
             dirty: false,
-            unsaved: false,
+            unsaved: dirty
+                .as_ref()
+                .is_some_and(|d| d.load(std::sync::atomic::Ordering::SeqCst)),
         };
         let (root, vol, mut cursor) = {
             let t = tree.read().unwrap();
@@ -184,10 +188,24 @@ impl LiveIndex {
             }
             let mut queue = HashMap::new();
             let mut poll = Instant::now();
+            let mut next_check = poll;
             while !cancel.stopped() {
                 if throttle {
                     if let Some(save) = timing.due(Instant::now()) {
-                        notify(save)
+                        if !save
+                            || dirty
+                                .as_ref()
+                                .is_none_or(|d| d.load(std::sync::atomic::Ordering::SeqCst))
+                        {
+                            notify(save)
+                        }
+                        if save
+                            && dirty
+                                .as_ref()
+                                .is_some_and(|d| d.load(std::sync::atomic::Ordering::SeqCst))
+                        {
+                            timing.unsaved = true;
+                        }
                     }
                 }
                 if let Some(start) = cursor {
@@ -232,9 +250,31 @@ impl LiveIndex {
                         }
                         poll = Instant::now() + Duration::from_secs(2)
                     }
-                    std::thread::sleep(Duration::from_millis(250))
+                    let wait = if queue.is_empty() {
+                        poll.saturating_duration_since(Instant::now())
+                    } else {
+                        Duration::from_millis(250)
+                    };
+                    let _ = cancel.cancelled().recv_timeout(wait);
                 } else {
-                    match rx.recv_timeout(Duration::from_millis(250)) {
+                    let wait = if !queue.is_empty() {
+                        Duration::from_millis(250)
+                    } else if timing.dirty {
+                        (timing.report + Duration::from_secs(30))
+                            .saturating_duration_since(Instant::now())
+                    } else if timing.unsaved {
+                        (timing.save + Duration::from_secs(60))
+                            .max(timing.report + Duration::from_secs(30))
+                            .saturating_duration_since(Instant::now())
+                    } else {
+                        Duration::from_secs(3600)
+                    };
+                    let event = crossbeam_channel::select! {
+                        recv(cancel.cancelled())->_=>return,
+                        recv(rx)->msg=>msg.map_err(|_|crossbeam_channel::RecvTimeoutError::Disconnected),
+                        default(wait)=>Err(crossbeam_channel::RecvTimeoutError::Timeout),
+                    };
+                    match event {
                         Ok(s) => {
                             let full = s.is_none();
                             let p = Path::new(&root).join(s.unwrap_or_default());
@@ -249,6 +289,16 @@ impl LiveIndex {
                         _ => (),
                     }
                 }
+                if queue.is_empty() {
+                    if tree.read().unwrap().journal != cursor {
+                        tree.write().unwrap().journal = cursor
+                    }
+                    continue;
+                }
+                if Instant::now() < next_check {
+                    continue;
+                }
+                next_check = Instant::now() + Duration::from_millis(250);
                 let keys: Vec<_> = queue
                     .iter()
                     .filter(|(_, v)| v.0 <= Instant::now())
@@ -256,13 +306,16 @@ impl LiveIndex {
                     .collect();
                 let mut changed = false;
                 for key in keys {
+                    if cancel.stopped() {
+                        return;
+                    }
                     let full = queue.remove(&key).unwrap().1;
                     let keep = {
                         let t = tree.read().unwrap();
                         let Some(i) = t.find(&key) else { continue };
                         retained(&t, i, full)
                     };
-                    if let Ok(f) = scan(&key, &vol, &cancel, &|_, _| {}, &keep) {
+                    if let Ok(f) = scan_patch(&key, &vol, &cancel, &keep) {
                         let mut t = tree.write().unwrap();
                         if let Some(i) = t.find(&key) {
                             patch(&mut t, i, f, &keep);

@@ -18,6 +18,21 @@ pub struct Link {
     bytes: u64,
     count: u32,
 }
+pub fn directory_id(p: &Path) -> Option<u64> {
+    let f = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(7)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+        .open(p)
+        .ok()?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    if unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut info) } == 0
+        || info.dwFileAttributes & 1024 != 0
+    {
+        return None;
+    }
+    Some((info.nFileIndexHigh as u64) << 32 | info.nFileIndexLow as u64).filter(|id| *id != 0)
+}
 pub fn identity(p: &Path) -> std::io::Result<Link> {
     let f = OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)

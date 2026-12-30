@@ -153,6 +153,7 @@ function App() {
   // Keep snapshots and selection deltas in issue order, even with asynchronous IPC.
   const pending = useRef(Promise.resolve())
   const act = useCallback<Act>((cmd, args) => {
+    if (cmd === 'cancel_scan') return invoke<void>(cmd).catch((e) => fail(String(e)))
     const next = pending.current
       .then(async () => {
         if (selectionCommands.has(cmd)) {
@@ -162,22 +163,45 @@ function App() {
         }
         if (cmd !== 'get_state') await invoke(cmd, args)
         if (!['update_settings', 'reveal_in_explorer', 'scan_browser_privacy'].includes(cmd)) {
-          const state = await invoke<Model>('get_state')
-          const prev = lastReport.current
-          state.report = !state.hasReport
-            ? null
-            : prev && prev.revision === state.revision && prev.scope === state.scope
-              ? prev.report
-              : await invoke<Model['report']>('get_volume_report', { id: state.scope })
-          lastReport.current = state
-          set(state)
+          for (let attempt = 0; attempt < 3; attempt++) {
+            const state = await invoke<Model>('get_state')
+            const prev = lastReport.current
+            state.report = !state.hasReport
+              ? null
+              : prev && prev.revision === state.revision && prev.scope === state.scope
+                ? prev.report
+                : await invoke<Model['report']>('get_volume_report', {
+                    id: state.scope,
+                    revision: state.revision,
+                  })
+            if (state.hasReport && !state.report) continue
+            lastReport.current = { scope: state.scope, revision: state.revision, report: state.report }
+            set(state)
+            break
+          }
         }
       })
       .catch((e) => fail(String(e)))
     pending.current = next
     return next
   }, [])
-  const refresh = () => act('get_state')
+  const refreshing = useRef(false),
+    refreshAgain = useRef(false)
+  const refresh = async () => {
+    if (refreshing.current) {
+      refreshAgain.current = true
+      return
+    }
+    refreshing.current = true
+    try {
+      do {
+        refreshAgain.current = false
+        await act('get_state')
+      } while (refreshAgain.current)
+    } finally {
+      refreshing.current = false
+    }
+  }
   useEffect(() => {
     refresh()
     invoke<typeof settings>('get_settings').then(configure)
@@ -200,15 +224,40 @@ function App() {
 
   useEffect(() => {
     if (!m) return
-    const load = () => invoke<Volume[]>('list_volumes').then(disks)
+    let running = false,
+      active = true,
+      again = false
+    const load = async () => {
+      if (document.hidden || !active) return
+      if (running) {
+        again = true
+        return
+      }
+      running = true
+      try {
+        const result = await invoke<Volume[]>('list_volumes')
+        if (active) disks(result)
+      } catch (e) {
+        if (active) fail(String(e))
+      } finally {
+        running = false
+        if (again) {
+          again = false
+          void load()
+        }
+      }
+    }
+    document.addEventListener('visibilitychange', load)
     load()
     const off = listen('volumes-changed', load)
-    const i = setInterval(load, 15000)
+    const i = choosing || !m.hasReport ? setInterval(load, 15000) : undefined
     return () => {
+      active = false
+      document.removeEventListener('visibilitychange', load)
       clearInterval(i)
       off.then((f) => f())
     }
-  }, [m?.demo])
+  }, [m?.demo, m?.hasReport, choosing])
   useEffect(() => {
     function key(e: KeyboardEvent) {
       if (e.key === 'Escape') {
@@ -605,6 +654,10 @@ function App() {
                     </div>
                     <div className="text-right">
                       <b>{fmt(v.total)}</b> · {t('已用', 'Used')} {fmt(v.used)}
+                      <small>
+                        {t('路径逻辑大小（硬链接重复计入）', 'Logical by path (links repeated)')}{' '}
+                        {fmt(r.logicalBytes)}
+                      </small>
                       <small>
                         <i /> {status}
                       </small>

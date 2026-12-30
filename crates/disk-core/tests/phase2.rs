@@ -232,3 +232,165 @@ fn ntfs_volume_permission_probe() {
         assert_eq!(t.size(0), 4);
     }
 }
+
+#[test]
+fn same_name_replacement_replays_new_identity() {
+    let d = Fixture::new("identity");
+    let sub = d.0.join("sub");
+    fs::create_dir(&sub).unwrap();
+    fs::write(sub.join("a"), b"123").unwrap();
+    let c = CancelToken::default();
+    let run = || scanner::walker::scan(d.root(), "fixture", &c, &|_, _| {}, &[]).unwrap();
+    let mut t = run();
+    fs::rename(&sub, d.0.join("old")).unwrap();
+    fs::create_dir(&sub).unwrap();
+    let cursor = Cursor {
+        usn_journal_id: 11,
+        next_usn: 8,
+    };
+    t.journal = Some(cursor);
+    apply_delta(
+        &mut t,
+        &c,
+        Changes {
+            cursor,
+            dirs: vec![String::new()],
+        },
+    )
+    .unwrap();
+    assert_eq!(t.size(0), run().size(0));
+    assert_eq!(t.size(t.find(sub.to_str().unwrap()).unwrap()), 0);
+}
+
+#[test]
+fn snapshot_rollback_preserves_previous_generation() {
+    let d = Fixture::new("rollback");
+    let db = ReportStore::at(d.0.clone()).unwrap();
+    let mut t = ScanTree {
+        volume_id: "test".into(),
+        ..Default::default()
+    };
+    t.add(SmNode::default(), None);
+    let mut r = Report {
+        volume_id: "test".into(),
+        created_at: 123,
+        ..Default::default()
+    };
+    db.save(&r, &t).unwrap();
+    db.0.execute_batch(
+        "CREATE TRIGGER fail BEFORE INSERT ON history BEGIN SELECT RAISE(ABORT,'fault'); END;",
+    )
+    .unwrap();
+    t.nodes[0].bytes = 7;
+    r.scanned_bytes = 7;
+    assert!(db.save(&r, &t).is_err());
+    assert_eq!(db.snapshot("test").unwrap().size(0), 0);
+    assert_eq!(db.latest().unwrap().scanned_bytes, 0);
+    assert_eq!(
+        d.0.read_dir()
+            .unwrap()
+            .filter(|e| e
+                .as_ref()
+                .unwrap()
+                .path()
+                .extension()
+                .is_some_and(|x| x == "idx" || x == "json"))
+            .count(),
+        2
+    );
+}
+#[test]
+fn logical_paths_include_links_and_unicode() {
+    let d = Fixture::new("links-paths");
+    let p = d.0.join("a");
+    fs::write(&p, vec![1; 1048576]).unwrap();
+    fs::hard_link(&p, d.0.join("\u{6587}\u{1f4c1}")).unwrap();
+    let t =
+        scanner::walker::scan(d.root(), "fixture", &Default::default(), &|_, _| {}, &[]).unwrap();
+    assert_eq!(t.nodes[0].logical, 2097152);
+    assert_eq!(t.nodes[0].files, 2);
+}
+#[test]
+fn precancelled_helper_never_connects() {
+    let c = CancelToken::default();
+    c.stop();
+    let err =
+        HelperClient::cancellable(r"\\.\pipe\syd-not-running", Request::Ping, &c).unwrap_err();
+    assert!(err.to_string().contains("Cancelled"));
+}
+
+#[test]
+fn helper_interrupts_pending_read() {
+    use std::{
+        os::windows::io::FromRawHandle,
+        ptr::null_mut,
+        time::{Duration, Instant},
+    };
+    use windows_sys::Win32::{Foundation::*, Storage::FileSystem::*, System::Pipes::*};
+    let name = format!(r"\\.\pipe\syd-cancel-{}", std::process::id());
+    let (ready, wait) = std::sync::mpsc::channel();
+    let (release, done) = std::sync::mpsc::channel();
+    let token = CancelToken::default();
+    std::thread::scope(|s| {
+        let name = &name;
+        let token = &token;
+        let server = s.spawn(move || unsafe {
+            let h = CreateNamedPipeW(
+                volume::wide(name).as_ptr(),
+                PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                PIPE_REJECT_REMOTE_CLIENTS,
+                1,
+                4096,
+                4096,
+                0,
+                null_mut(),
+            );
+            assert_ne!(h, INVALID_HANDLE_VALUE);
+            let mut f = fs::File::from_raw_handle(h);
+            ready.send(()).unwrap();
+            assert!(ConnectNamedPipe(h, null_mut()) != 0 || GetLastError() == ERROR_PIPE_CONNECTED);
+            let _: Request = receive(&mut f, 4096).unwrap();
+            token.stop();
+            let _ = done.recv_timeout(Duration::from_secs(3));
+        });
+        wait.recv_timeout(Duration::from_secs(2)).unwrap();
+        let start = Instant::now();
+        assert!(HelperClient::cancellable(name, Request::Ping, token).is_err());
+        assert!(start.elapsed() < Duration::from_millis(1500));
+        release.send(()).unwrap();
+        server.join().unwrap();
+    });
+}
+
+#[test]
+fn rdcw_same_name_replacement_matches_full_scan() {
+    use std::{
+        sync::{Arc, RwLock},
+        time::Duration,
+    };
+    let d = Fixture::new("rdcw-replacement");
+    let sub = d.0.join("sub");
+    fs::create_dir(&sub).unwrap();
+    fs::write(sub.join("a"), b"123").unwrap();
+    let run = || {
+        scanner::walker::scan(d.root(), "fixture", &Default::default(), &|_, _| {}, &[]).unwrap()
+    };
+    let tree = Arc::new(RwLock::new(run()));
+    let token = CancelToken::default();
+    let cancel = token.clone();
+    let watched = tree.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let watcher = std::thread::spawn(move || {
+        disk_core::live::LiveIndex::run(watched, cancel, || {
+            let _ = tx.send(());
+        })
+    });
+    std::thread::sleep(Duration::from_millis(550));
+    fs::rename(&sub, d.0.join("old")).unwrap();
+    fs::create_dir(&sub).unwrap();
+    let result = rx.recv_timeout(Duration::from_secs(12));
+    token.stop();
+    watcher.join().unwrap();
+    result.unwrap();
+    assert_eq!(tree.read().unwrap().size(0), run().size(0));
+}

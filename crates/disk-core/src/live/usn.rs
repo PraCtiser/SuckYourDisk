@@ -240,7 +240,7 @@ pub fn apply_delta(t: &mut ScanTree, cancel: &CancelToken, delta: Changes) -> Re
     for key in keys {
         if let Some(i) = t.find(&key) {
             let keep = super::retained(t, i, false);
-            let fresh = scan(&key, &t.volume_id, cancel, &|_, _| {}, &keep)?;
+            let fresh = scan_patch(&key, &t.volume_id, cancel, &keep)?;
             super::patch(t, i, fresh, &keep)
         }
     }

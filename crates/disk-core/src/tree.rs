@@ -99,6 +99,7 @@ pub fn mark(s: &str) -> u32 {
 pub struct SmNode {
     pub name: String,
     pub dir: bool,
+    pub directory_id: Option<u64>,
     pub bytes: u64,
     pub logical: u64,
     pub files: u64,
@@ -202,7 +203,7 @@ impl ScanTree {
     }
     pub fn save_to_file(&self, p: &Path) -> anyhow::Result<()> {
         let mut w = BufWriter::new(File::create(p)?);
-        w.write_all(b"SMDIDXW1\x02")?;
+        w.write_all(b"SMDIDXW1\x03")?;
         bincode::serialize_into(&mut w, self)?;
         w.flush()?;
         Ok(())
@@ -211,7 +212,7 @@ impl ScanTree {
         let mut r = BufReader::new(File::open(p)?);
         let mut h = [0; 9];
         r.read_exact(&mut h)?;
-        anyhow::ensure!(&h == b"SMDIDXW1\x02");
+        anyhow::ensure!(&h == b"SMDIDXW1\x03");
         Ok(bincode::deserialize_from(r)?)
     }
 }

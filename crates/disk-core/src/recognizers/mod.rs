@@ -172,6 +172,7 @@ pub fn report(t: &ScanTree, v: VolumeInfo) -> Report {
         user_files: n.bytes.saturating_sub(bytes),
         applications,
         scanned_files: n.files,
+        logical_bytes: n.logical,
         scanned_bytes: n.bytes,
         denied_dirs: t.denied,
         root: n.name.clone(),

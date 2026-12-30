@@ -31,7 +31,7 @@ struct AppState {
     privacy_scanned: bool,
     report: Option<Arc<Report>>,
     tree: Arc<RwLock<ScanTree>>,
-    cached_plan: CleanPlan,
+    cached_plan: Arc<CleanPlan>,
     index: Arc<KindIndex>,
     selected: HashSet<String>,
     settings: Settings,
@@ -109,13 +109,13 @@ impl AppState {
     fn changed(&mut self) {
         self.revision += 1;
         self.index = Arc::new(KindIndex::new(self.report.as_deref()));
-        self.cached_plan = self.plan();
+        self.cached_plan = Arc::new(self.plan());
     }
     fn selection(&mut self, changed: bool) -> Value {
         if changed {
-            self.cached_plan = self.plan();
+            self.cached_plan = Arc::new(self.plan());
         }
-        json!({"selected":self.selected,"plan":self.cached_plan})
+        json!({"selected":self.selected,"plan":self.cached_plan.as_ref()})
     }
     fn plan(&self) -> CleanPlan {
         self.report
@@ -145,18 +145,31 @@ fn get_state_sync(s: S) -> Value {
             Some(json!({"volume":r.volume,"files":r.scanned_files,"live":p.live,"engine":r.engine}))
         })
         .collect();
+    let (privacy, revision, scope, has_report, selected, plan, demo, live, phase, run) = (
+        m.privacy_scanned,
+        m.revision,
+        m.scope.clone(),
+        m.report.is_some(),
+        m.selected.clone(),
+        m.cached_plan.clone(),
+        m.demo,
+        m.live.clone(),
+        m.phase.clone(),
+        m.run.clone(),
+    );
+    drop(m);
     json!({
-            "privacyScanned":m.privacy_scanned,
-            "revision":m.revision,
-            "scope":m.scope,
+            "privacyScanned":privacy,
+            "revision":revision,
+            "scope":scope,
             "volumes":volumes,
-            "hasReport":m.report.is_some(),
-            "selected":m.selected,
-            "plan":m.cached_plan,
-            "demo":m.demo,
-            "live":m.live,
-            "phase":m.phase,
-            "run":m.run
+            "hasReport":has_report,
+            "selected":selected,
+            "plan":plan.as_ref(),
+            "demo":demo,
+            "live":live,
+            "phase":phase,
+            "run":run
     })
 }
 #[tauri::command]
@@ -534,7 +547,7 @@ fn start_clean_sync(
         || m.generation != generation
         || !m.report.as_ref().is_some_and(|r| Arc::ptr_eq(r, &report))
         || m.selected != selected
-        || m.cached_plan != plan
+        || *m.cached_plan != plan
     {
         return Err("Plan changed".into());
     }
@@ -599,7 +612,7 @@ fn close_clean_run_sync(app: AppHandle, s: S) -> Result<(), String> {
     }
     m.run = None;
     let cleaned = std::mem::take(&mut m.cached_plan);
-    for i in cleaned.items {
+    for i in &cleaned.items {
         m.selected.remove(&i.id);
     }
     if m.demo {
@@ -844,6 +857,7 @@ impl AppState {
             .collect()
     }
     fn publish(&self) {
+        desktop::wake();
         shell::publish(
             self.visible()
                 .map(|p| {
@@ -1090,12 +1104,14 @@ fn request_exit(app: &AppHandle) {
                 m.slots
                     .values()
                     .filter(|p| p.dirty.load(SeqCst))
-                    .filter_map(|p| Some((p.durable.clone()?, p.tree.clone())))
+                    .filter_map(|p| Some((p.durable.clone()?, p.tree.clone(), p.writer.clone())))
                     .collect::<Vec<_>>()
             };
-            for (r, t) in pending {
+            for (r, t, writer) in pending {
+                let _guard = writer.lock().unwrap();
                 if let Ok(t) = t.read() {
-                    let _ = ReportStore::open().and_then(|db| db.save(&r, &t));
+                    let fresh = report(&t, r.volume.clone());
+                    let _ = ReportStore::open().and_then(|db| db.save(&fresh, &t));
                 }
             }
             let _ = tx.send(());

@@ -8,11 +8,41 @@ pub(super) struct Slot {
     pub tree: Arc<RwLock<ScanTree>>,
     pub cancel: CancelToken,
     pub dirty: Arc<AtomicBool>,
+    pub writer: Arc<Mutex<()>>,
     pub live: bool,
     pub progress: (u64, u64),
     pub privacy: bool,
 }
+impl Slot {
+    /// Called with both the writer guard and app state lock held.
+    fn install(
+        &mut self,
+        scan: &CancelToken,
+        report: Arc<Report>,
+        tree: Arc<RwLock<ScanTree>>,
+    ) -> bool {
+        if scan.stopped() || EXITING.load(SeqCst) {
+            return false;
+        }
+        self.cancel.stop();
+        self.cancel = Default::default();
+        self.tree = tree;
+        self.report = Some(report.clone());
+        self.durable = Some(report);
+        self.privacy = false;
+        self.live = true;
+        self.dirty = Arc::new(AtomicBool::new(true));
+        true
+    }
+}
 impl AppState {
+    fn report_at(&self, scope: &str, revision: u64) -> Option<Arc<Report>> {
+        if self.scope != scope || self.revision != revision {
+            return None;
+        }
+        self.report.clone()
+    }
+
     pub fn visible(&self) -> impl Iterator<Item = &Slot> {
         self.slots
             .iter()
@@ -80,6 +110,7 @@ fn merge(reports: &[Arc<Report>]) -> Option<Arc<Report>> {
         r.user_files += x.user_files;
         r.scanned_files += x.scanned_files;
         r.scanned_bytes += x.scanned_bytes;
+        r.logical_bytes += x.logical_bytes;
         r.denied_dirs += x.denied_dirs;
         for t in &x.things {
             let mut t = t.clone();
@@ -114,15 +145,15 @@ fn merge(reports: &[Arc<Report>]) -> Option<Arc<Report>> {
     Some(Arc::new(r))
 }
 #[tauri::command]
-pub(super) async fn get_volume_report(app: AppHandle, id: String) -> Result<Value, String> {
+pub(super) async fn get_volume_report(
+    app: AppHandle,
+    id: String,
+    revision: u64,
+) -> Result<Value, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let state = app.state::<Shared>();
         let m = state.lock().unwrap();
-        let report = if id == m.scope {
-            m.report.clone()
-        } else {
-            m.slots.get(&id).and_then(|p| p.report.clone())
-        };
+        let report = m.report_at(&id, revision);
         drop(m);
         json!(report.as_deref())
     })
@@ -232,10 +263,7 @@ pub(super) fn begin(
         p.progress = (0, 0)
     }
     for v in &targets {
-        let p = m.slots.entry(v.id.clone()).or_default();
-        p.cancel.stop();
-        p.live = false;
-        p.cancel = Default::default();
+        m.slots.entry(v.id.clone()).or_default();
     }
     m.generation += 1;
     m.phase = ScanPhase::Loading;
@@ -318,21 +346,27 @@ fn scan_one(
     if c.stopped() {
         return Ok(());
     }
-    ReportStore::open()
-        .and_then(|db| db.save(&r, &t))
-        .map_err(err)?;
+    // The slot swap is the commit point. Keep watching the old tree until then.
+    let writer = state
+        .lock()
+        .unwrap()
+        .slots
+        .get(&v.id)
+        .ok_or("Disconnected")?
+        .writer
+        .clone();
+    let guard = writer.lock().unwrap();
+    let initial_revision = t.tree_revision;
     let tree = Arc::new(RwLock::new(t));
     let mut m = state.lock().unwrap();
-    if c.stopped() {
+    let p = m.slots.get_mut(&v.id).ok_or("Disconnected")?;
+    if !Arc::ptr_eq(&writer, &p.writer) {
+        return Err("Volume changed".into());
+    }
+    let previous = p.report.clone();
+    if !p.install(c, r.clone(), tree.clone()) {
         return Ok(());
     }
-    let p = m.slots.get_mut(&v.id).ok_or("Disconnected")?;
-    let previous = p.report.replace(r.clone());
-    p.tree = tree.clone();
-    p.durable = Some(r.clone());
-    p.privacy = false;
-    p.live = true;
-    p.dirty = Default::default();
     let token = p.cancel.clone();
     let dirty = p.dirty.clone();
     if let Some(old) = previous {
@@ -347,10 +381,16 @@ fn scan_one(
             .filter(|i| i.preselected)
             .map(|i| i.id.clone()),
     );
+    m.register_tasks();
     m.project();
     drop(m);
     update(app);
     let (app, state, id, root) = (app.clone(), state.clone(), v.id.clone(), root.clone());
+    let app_for_error = app.clone();
+    let live_writer = writer.clone();
+    let initial_tree = tree.clone();
+    let initial_dirty = dirty.clone();
+    let snapshot = initial_tree.read().unwrap();
     thread::spawn(move || {
         LiveIndex::run_tracked(tree.clone(), token.clone(), dirty.clone(), |save| {
             let Ok(vol) = volume::current(&root) else {
@@ -360,6 +400,10 @@ fn scan_one(
                 return;
             }
             let fresh = {
+                let _lock = save.then(|| live_writer.lock().unwrap());
+                if token.stopped() {
+                    return;
+                }
                 let t = tree.read().unwrap();
                 let r = report(&t, vol);
                 if save
@@ -421,7 +465,7 @@ fn scan_one(
             if m.revision == revision && m.selected == selected {
                 m.report = projected;
                 m.index = index;
-                m.cached_plan = plan;
+                m.cached_plan = Arc::new(plan);
                 m.revision += 1;
                 m.publish();
             } else {
@@ -442,6 +486,15 @@ fn scan_one(
             update(&app);
         }
     });
+    let t = snapshot;
+    match ReportStore::open().and_then(|db| db.save(&r, &t)) {
+        Ok(()) if t.tree_revision == initial_revision => initial_dirty.store(false, SeqCst),
+        Err(e) => {
+            let _ = app_for_error.emit("scan-error", format!("Unsaved: {e}"));
+        }
+        _ => {}
+    }
+    drop(guard);
     Ok(())
 }
 
@@ -481,6 +534,35 @@ mod tests {
             scanned_files: 7,
             ..Default::default()
         })
+    }
+    #[test]
+    fn cancelled_install_keeps_listener_and_report() {
+        let old = fixture("old");
+        let mut slot = Slot {
+            live: true,
+            report: Some(old.clone()),
+            ..Default::default()
+        };
+        let listener = slot.cancel.clone();
+        let cancel = CancelToken::default();
+        cancel.stop();
+        assert!(!slot.install(&cancel, fixture("new"), Default::default()));
+        assert!(slot.live && !listener.stopped());
+        assert!(Arc::ptr_eq(slot.report.as_ref().unwrap(), &old));
+        assert!(slot.install(&Default::default(), fixture("new"), Default::default()));
+        assert!(listener.stopped() && !slot.cancel.stopped() && slot.dirty.load(SeqCst));
+    }
+    #[test]
+    fn ipc_rejects_stale_projection() {
+        let m = AppState {
+            scope: ALL.into(),
+            revision: 9,
+            report: Some(fixture("test")),
+            ..Default::default()
+        };
+        assert!(m.report_at(ALL, 9).is_some());
+        assert!(m.report_at(ALL, 8).is_none());
+        assert!(m.report_at("test", 9).is_none());
     }
     #[test]
     fn grouping_and_unknown_fallback() {

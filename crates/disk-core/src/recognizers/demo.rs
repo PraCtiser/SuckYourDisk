@@ -118,6 +118,7 @@ impl DemoData {
             },
             things,
             user_files: 247 * g,
+            logical_bytes: 386 * g,
             scanned_bytes: 386 * g,
             scanned_files: 1416500,
             ..Default::default()

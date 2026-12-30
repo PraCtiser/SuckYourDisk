@@ -46,18 +46,33 @@ export function TreemapView({
     [menu, pop] = useState<{ x: number; y: number; n: Node }>()
   const ref = useRef<HTMLCanvasElement>(null),
     [size, resize] = useState({ w: 0, h: 0, d: 1 })
+  const [loaded, ready] = useState(''),
+    [error, setError] = useState('')
+  const [retry, reload] = useState(0)
   const path = trail.at(-1)!
+  const key = JSON.stringify([trail, revision, retry])
+  const enabled = key === loaded
   useEffect(() => {
     let active = true
-    invoke<Node[]>('get_treemap_children', { path }).then((v) => {
-      if (active) set(v)
-    })
+    pop(undefined)
+    setError('')
+    ready('')
+    invoke<Node[]>('get_treemap_children', { path })
+      .then((v) => {
+        if (active) {
+          set(v)
+          ready(key)
+        }
+      })
+      .catch((e) => {
+        if (active) setError(String(e))
+      })
     show(undefined)
     hit(undefined)
     return () => {
       active = false
     }
-  }, [path, revision])
+  }, [key])
   useEffect(() => {
     const esc = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
@@ -97,9 +112,12 @@ export function TreemapView({
   useEffect(() => {
     const c = ref.current!,
       ctx = c.getContext('2d')!
-    c.width = size.w * size.d
-    c.height = size.h * size.d
-    ctx.scale(size.d, size.d)
+    const w = Math.round(size.w * size.d),
+      h = Math.round(size.h * size.d)
+    if (c.width !== w) c.width = w
+    if (c.height !== h) c.height = h
+    ctx.setTransform(size.d, 0, 0, size.d, 0, 0)
+    ctx.clearRect(0, 0, size.w, size.h)
     for (const { x, y, w, h, node: n, parent } of boxes) {
       const inherit = parent && palette[kinds.indexOf(parent.kind)]
       const color = palette[kinds.indexOf(n.kind)] || inherit || palette[9]
@@ -125,6 +143,7 @@ export function TreemapView({
   }, [boxes, palette, size])
   const highlight = hover && boxes.find((b) => b.node === hover)
   function find(e: React.MouseEvent) {
+    if (!enabled) return
     const { offsetX: x, offsetY: y } = e.nativeEvent
     for (let i = boxes.length - 1; i >= 0; i--) {
       const b = boxes[i]
@@ -147,7 +166,9 @@ export function TreemapView({
         ))}
       </div>
       <div className="mapArea">
+        {error && <button onClick={() => reload(retry + 1)}>{error} / Retry</button>}
         <canvas
+          style={{ visibility: enabled ? 'visible' : 'hidden' }}
           ref={ref}
           onMouseLeave={() => hit(undefined)}
           onMouseMove={(e) => {

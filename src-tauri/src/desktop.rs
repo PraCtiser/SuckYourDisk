@@ -127,6 +127,8 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             let _ = begin(a.clone(), ids, true, true);
         }
         let mut last_day = disk_core::store::today();
+        let _ = TRAY_THREAD.set(thread::current());
+        let mut previous = None;
         while !TRAY_STOP.load(SeqCst) {
             let day = disk_core::store::today();
             if day != last_day {
@@ -149,12 +151,13 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             let info = {
                 let state = a.state::<Shared>();
                 let info = state
-                    .try_lock()
+                    .lock()
                     .ok()
                     .and_then(|m| m.report.as_ref().map(|r| (r.volume.free, m.live.clone())));
                 info
             };
-            if let Some((free, live)) = info {
+            if let Some((free, live)) = info.filter(|x| Some(x) != previous.as_ref()) {
+                previous = Some((free, live.clone()));
                 let app = a.clone();
                 let _ = a.run_on_main_thread(move || {
                     if !TRAY_STOP.load(SeqCst) {
@@ -168,12 +171,7 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                     }
                 });
             }
-            for _ in 0..50 {
-                if TRAY_STOP.load(SeqCst) {
-                    return;
-                }
-                thread::sleep(std::time::Duration::from_millis(100));
-            }
+            thread::park_timeout(std::time::Duration::from_secs(60));
         }
     });
     Ok(())
@@ -263,11 +261,20 @@ fn devices(a: AppHandle) {
     }
 }
 
+static TRAY_THREAD: std::sync::OnceLock<thread::Thread> = std::sync::OnceLock::new();
 static TRAY_STOP: AtomicBool = AtomicBool::new(false);
 static DEVICES_HWND: std::sync::atomic::AtomicPtr<std::ffi::c_void> =
     std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+pub(super) fn wake() {
+    if let Some(t) = TRAY_THREAD.get() {
+        t.unpark()
+    }
+}
 pub fn stop() {
     TRAY_STOP.store(true, SeqCst);
+    if let Some(t) = TRAY_THREAD.get() {
+        t.unpark()
+    }
     let h = DEVICES_HWND.load(SeqCst);
     if !h.is_null() {
         unsafe {
