@@ -142,7 +142,10 @@ function App() {
     [picked, pick] = useState<string[]>()
   const lastReport = useRef<Pick<Model, 'revision' | 'scope' | 'report'> | undefined>(undefined)
   useEffect(() => {
-    if (modal === 'settings') invoke<{ running: boolean }>('helper_status').then((x) => service(x.running))
+    if (modal === 'settings')
+      invoke<{ running: boolean }>('helper_status')
+        .then((x) => service(x.running))
+        .catch(() => service(false))
   }, [modal])
   const release = useRelease()
   const scroller = useRef<HTMLElement>(null)
@@ -856,107 +859,142 @@ function App() {
               </div>
             )}
           </main>
-          {modal && (
-            <div
-              className="overlay"
-              onMouseDown={(e) => {
+          {modal === 'settings' ? (
+            <dialog
+              className="preferences"
+              aria-labelledby="prefsTitle"
+              ref={openPreferences}
+              onCancel={() => show('')}
+              onClick={(e) => {
                 if (e.target === e.currentTarget) show('')
               }}
             >
-              <div className="dialog card">
-                {modal === 'settings' ? (
-                  <>
-                    <h2>{t('设置', 'Settings')}</h2>
-                    <label>
-                      <input
-                        type="checkbox"
-                        checked={settings.autoScan}
+              <header>
+                <h2 id="prefsTitle">{t('设置', 'Settings')}</h2>
+                <button className="plain" aria-label={t('关闭', 'Close')} onClick={() => show('')}>
+                  <X size={19} />
+                </button>
+              </header>
+              <div className="prefsBody">
+                <h3>{t('界面', 'Appearance')}</h3>
+                <div className="prefsGroup">
+                  {(['language', 'theme'] as const).map((key, j) => (
+                    <label key={key}>
+                      {j ? t('主题', 'Theme') : t('语言', 'Language')}
+                      <select
+                        value={settings[key]}
                         onChange={(e) => {
-                          const next = { ...settings, autoScan: e.target.checked }
+                          const next = { ...settings, [key]: e.target.value }
                           configure(next)
                           act('update_settings', { settings: next })
                         }}
-                      />
-                      {t('启动时自动扫描', 'Scan automatically at startup')}
+                      >
+                        <option value="">{t('跟随系统', 'System')}</option>
+                        {j ? (
+                          <>
+                            <option value="light">{t('浅色', 'Light')}</option>
+                            <option value="dark">{t('深色', 'Dark')}</option>
+                          </>
+                        ) : (
+                          <>
+                            <option value="zh">中文</option>
+                            <option value="en">English</option>
+                          </>
+                        )}
+                      </select>
                     </label>
-                    <UpdateCard t={t} release={release} demo={demo} />
-                    {(['language', 'theme'] as const).map((key, j) => (
-                      <label key={key}>
-                        {j ? t('主题', 'Theme') : t('语言', 'Language')}
-                        <select
-                          value={settings[key]}
-                          onChange={(e) => {
-                            const next = { ...settings, [key]: e.target.value }
-                            configure(next)
-                            act('update_settings', { settings: next })
-                          }}
-                        >
-                          <option value="">{t('跟随系统', 'System')}</option>
-                          {j ? (
-                            <>
-                              <option value="light">{t('浅色', 'Light')}</option>
-                              <option value="dark">{t('深色', 'Dark')}</option>
-                            </>
-                          ) : (
-                            <>
-                              <option value="zh">中文</option>
-                              <option value="en">English</option>
-                            </>
-                          )}
-                        </select>
-                      </label>
-                    ))}
-                    <label>
-                      smd-helper{' '}
-                      <span>
-                        {helper === undefined
-                          ? '…'
-                          : helper
-                            ? t('已连接', 'Connected')
-                            : t('不可用', 'Unavailable')}
-                      </span>
-                    </label>
-                    <label>
-                      {t('扫描引擎', 'Scan engine')}
-                      <span>{demo ? 'Demo' : r?.engine || '—'}</span>
-                    </label>
-                    <label>
-                      {t('关闭窗口时销毁界面仅留托盘（低内存模式）', 'Release window on close and keep tray')}
-                      <input
-                        type="checkbox"
-                        checked={settings.closeToTrayDestroyWebview}
-                        onChange={(e) => {
-                          const next = {
-                            ...settings,
-                            closeToTrayDestroyWebview: e.target.checked,
-                          }
-                          configure(next)
-                          act('update_settings', { settings: next })
-                        }}
-                      />
-                    </label>
-                    <label>
-                      {t('演示模式', 'Demo')}
-                      <input
-                        type="checkbox"
-                        checked={demo}
-                        disabled={scanning}
-                        onChange={() => {
-                          go(-1)
-                          act('load_demo_mode', { enabled: !demo })
-                          show('')
-                        }}
-                      />
-                    </label>
-                    <small>
-                      Ctrl+R · {t('重新扫描', 'Rescan')}　Ctrl+, · {t('设置', 'Settings')}　Esc ·{' '}
-                      {t('关闭', 'Close')}
-                    </small>
-                    <button className="primary mt-5" onClick={() => show('')}>
-                      {t('完成', 'Done')}
-                    </button>
-                  </>
-                ) : (
+                  ))}
+                </div>
+                <h3>{t('启动与窗口', 'Startup and window')}</h3>
+                <div className="prefsGroup">
+                  <label>
+                    {t('启动时自动扫描', 'Scan automatically at startup')}
+                    <input
+                      type="checkbox"
+                      checked={settings.autoScan}
+                      onChange={(e) => {
+                        const next = { ...settings, autoScan: e.target.checked }
+                        configure(next)
+                        act('update_settings', { settings: next })
+                      }}
+                    />
+                  </label>
+                  <label>
+                    <span>
+                      {t('低内存模式', 'Low memory mode')}
+                      <small>
+                        {t(
+                          '关闭窗口时释放界面，仅保留托盘图标',
+                          'Release the window on close and keep the tray icon',
+                        )}
+                      </small>
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={settings.closeToTrayDestroyWebview}
+                      onChange={(e) => {
+                        const next = {
+                          ...settings,
+                          closeToTrayDestroyWebview: e.target.checked,
+                        }
+                        configure(next)
+                        act('update_settings', { settings: next })
+                      }}
+                    />
+                  </label>
+                </div>
+                <h3>{t('诊断', 'Diagnostics')}</h3>
+                <div className="prefsGroup">
+                  <label>
+                    {t('演示模式', 'Demo')}
+                    <input
+                      type="checkbox"
+                      checked={demo}
+                      disabled={scanning}
+                      onChange={() => {
+                        go(-1)
+                        act('load_demo_mode', { enabled: !demo })
+                        show('')
+                      }}
+                    />
+                  </label>
+                  <div className="diagnostic">
+                    smd-helper{' '}
+                    <span>
+                      {helper === undefined
+                        ? t('检测中…', 'Checking…')
+                        : helper
+                          ? t('已连接', 'Connected')
+                          : t('不可用', 'Unavailable')}
+                    </span>
+                  </div>
+                  <div className="diagnostic">
+                    {t('扫描引擎', 'Scan engine')}
+                    <span>{demo ? 'Demo' : r?.engine || t('暂无数据', 'No data')}</span>
+                  </div>
+                </div>
+                <h3>{t('版本与更新', 'Version and updates')}</h3>
+                <UpdateCard t={t} release={release} demo={demo} />
+              </div>
+              <footer>
+                <small>
+                  Ctrl+R · {t('重新扫描', 'Rescan')}　Ctrl+, · {t('设置', 'Settings')}　Esc ·{' '}
+                  {t('关闭', 'Close')}
+                </small>
+                <button className="primary" onClick={() => show('')}>
+                  {t('完成', 'Done')}
+                </button>
+              </footer>
+            </dialog>
+          ) : (
+            modal && (
+              <div
+                className="overlay"
+                onMouseDown={(e) => {
+                  if (e.target === e.currentTarget) show('')
+                }}
+              >
+                <div className="dialog card">
                   <CleanSheet
                     items={plan.items}
                     t={t}
@@ -969,9 +1007,9 @@ function App() {
                       })
                     }}
                   />
-                )}
+                </div>
               </div>
-            </div>
+            )
           )}
         </>
       )}
@@ -1008,3 +1046,8 @@ createRoot(document.getElementById('root')!).render(
     <App />
   </Boundary>,
 )
+function openPreferences(dialog: HTMLDialogElement | null) {
+  if (!dialog) return
+  dialog.showModal()
+  return () => dialog.close()
+}

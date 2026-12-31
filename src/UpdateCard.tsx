@@ -26,25 +26,38 @@ export function UpdateCard({
   release: ReturnType<typeof useRelease>
   demo: boolean
 }) {
+  const status = demo
+    ? t('演示模式下不可用', 'Unavailable in demo mode')
+    : loading
+      ? t('正在检查…', 'Checking…')
+      : info === undefined
+        ? t('仅手动检查', 'Manual checks only')
+        : info === null
+          ? t('暂时无法检查更新', 'Check unavailable')
+          : info.newer
+            ? t('发现新版本', 'New version') + ' ' + info.latest
+            : t('已是最新版本', 'Up to date')
   return (
-    <div className="update">
-      SuckYourDisk · v{info?.current || '0.1.2'}
-      {!demo && info?.newer && (
+    <div className="prefsGroup">
+      <div className="versionRow">
+        <span>
+          SuckYourDisk　v{info?.current || '0.1.2'}
+          <small role="status">{status}</small>
+        </span>
+        <button disabled={demo || loading} onClick={check}>
+          {t('检查更新', 'Check for updates')}
+        </button>
+      </div>
+      {!demo && !loading && info?.newer && (
         <>
-          <p>
-            {t('新版本', 'Update')} {info.latest}
+          <p className="notes" tabIndex={0}>
+            {info.notes}
           </p>
-          <p className="notes">{info.notes}</p>
           <button onClick={() => invoke('open_release')}>
             {t('下载并手动安装', 'Download and install manually')}
           </button>
         </>
       )}
-      {!demo && info && !info.newer && <small>{t('已是最新版本', 'Up to date')}</small>}
-      {!demo && info === null && <small>{t('暂时无法检查更新', 'Check unavailable')}</small>}
-      <button disabled={demo || loading} onClick={check}>
-        {loading ? '…' : t('检查更新', 'Check for updates')}
-      </button>
     </div>
   )
 }
