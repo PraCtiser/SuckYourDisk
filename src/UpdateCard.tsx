@@ -1,27 +1,20 @@
 import { invoke } from '@tauri-apps/api/core'
-import { useState, useEffect } from 'react'
+import { useState } from 'react'
 import { Lang } from './lib/data'
 type Release = { newer: boolean; latest: string; current: string; notes: string }
-export function useRelease(demo: boolean | undefined, auto: boolean) {
+export function useRelease() {
   const [info, set] = useState<Release | null>(),
     [loading, busy] = useState(false)
-  async function check(automatic = false) {
+  async function check() {
     busy(true)
     try {
-      const r = await invoke<Release | null>('check_updates', { automatic })
-      if (r || !automatic) set(r)
+      set(await invoke<Release | null>('check_updates', { automatic: false }))
     } catch {
-      if (!automatic) set(null)
+      set(null)
     } finally {
       busy(false)
     }
   }
-  useEffect(() => {
-    if (demo !== false || !auto || location.search.includes('view=tray')) return
-    check(true)
-    const id = setInterval(() => check(true), 86400000)
-    return () => clearInterval(id)
-  }, [demo, auto])
   return { info, loading, check }
 }
 export function UpdateCard({
@@ -49,7 +42,7 @@ export function UpdateCard({
       )}
       {!demo && info && !info.newer && <small>{t('已是最新版本', 'Up to date')}</small>}
       {!demo && info === null && <small>{t('暂时无法检查更新', 'Check unavailable')}</small>}
-      <button disabled={demo || loading} onClick={() => check()}>
+      <button disabled={demo || loading} onClick={check}>
         {loading ? '…' : t('检查更新', 'Check for updates')}
       </button>
     </div>

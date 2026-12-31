@@ -131,7 +131,7 @@ function App() {
     [settings, configure] = useState({
       autoScan: false,
       selectedVolumes: [] as string[],
-      autoUpdate: true,
+      autoUpdate: false,
       theme: '',
       language: '',
       closeToTrayDestroyWebview: true,
@@ -143,7 +143,7 @@ function App() {
   useEffect(() => {
     if (modal === 'settings') invoke<{ running: boolean }>('helper_status').then((x) => service(x.running))
   }, [modal])
-  const release = useRelease(m?.demo, settings.autoUpdate)
+  const release = useRelease()
   const scroller = useRef<HTMLElement>(null)
   const en = settings.language === 'en' || (!settings.language && !navigator.language.startsWith('zh'))
   const t = useCallback<Lang>((zh, enText) => (en ? enText : zh), [en])
@@ -549,7 +549,6 @@ function App() {
               {t('设置', 'Settings')}
               <small>Ctrl+,</small>
             </button>
-            <UpdateCard t={t} release={release} demo={demo} />
           </aside>
           <main>
             <header>
@@ -875,21 +874,6 @@ function App() {
                         }}
                       />
                       {t('启动时自动扫描', 'Scan automatically at startup')}
-                    </label>
-                    <label>
-                      <input
-                        type="checkbox"
-                        checked={settings.autoUpdate}
-                        onChange={(e) => {
-                          const next = {
-                            ...settings,
-                            autoUpdate: e.target.checked,
-                          }
-                          configure(next)
-                          act('update_settings', { settings: next })
-                        }}
-                      />{' '}
-                      {t('自动检查更新', 'Automatically check for updates')}
                     </label>
                     <UpdateCard t={t} release={release} demo={demo} />
                     {(['language', 'theme'] as const).map((key, j) => (
