@@ -69,7 +69,7 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
         .text("exit", "退出")
         .build()?;
     let tray = TrayIconBuilder::with_id("disk")
-        .icon(app.default_window_icon().unwrap().clone())
+        .icon(tauri::include_image!("icons/tray.png"))
         .menu(&menu)
         .show_menu_on_left_click(false)
         .tooltip("SuckYourDisk")
