@@ -110,7 +110,8 @@ code,.warn{font-size:12px;overflow-wrap:anywhere}code{color:var(--muted)}
 .dark .preferences{--paper:#1c1e24;--secondary:#bbc2cf;--action:#83bcff}
 .preferences::backdrop{background:#0b162759;backdrop-filter:blur(7px)}
 .preferences header,.preferences footer{display:flex;align-items:center;justify-content:space-between;padding:10px var(--pad);gap:12px;min-height:0;height:auto;flex:none;border:0}
-.preferences footer .primary{background:#0965d4;justify-content:center;min-width:84px;padding:8px 16px}
+.preferences footer .primary{margin-left:auto;background:#0965d4;justify-content:center;min-width:84px;padding:8px 16px}
+.prefsScan{display:flex;align-items:center;gap:8px;padding:0 var(--pad) 12px;color:var(--action);font-size:13px;flex:none}
 .prefsBody{overflow:auto;padding:0 var(--pad);overscroll-behavior:contain}
 .preferences h3{font-size:13px;color:var(--secondary);margin:14px 0 4px}
 .preferences h3:first-child{margin-top:0}

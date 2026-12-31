@@ -1,3 +1,4 @@
+mod login;
 mod multi;
 use multi::*;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
@@ -915,6 +916,7 @@ pub fn run() {
             close_clean_run,
             reveal_in_explorer,
             get_treemap_children,
+            login::login_startup,
             get_settings,
             update_settings,
             list_volumes,

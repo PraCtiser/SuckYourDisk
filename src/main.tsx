@@ -147,6 +147,31 @@ function App() {
         .then((x) => service(x.running))
         .catch(() => service(false))
   }, [modal])
+  const [login, setLogin] = useState('loading')
+  const [loginError, setLoginError] = useState('')
+  const loginRequest = useRef(0)
+  const syncLogin = useCallback(async (enabled?: boolean) => {
+    const request = ++loginRequest.current
+    setLogin('loading')
+    setLoginError('')
+    try {
+      const state = await invoke<string>('login_startup', { enabled: enabled ?? null })
+      if (request === loginRequest.current) setLogin(state)
+    } catch (error) {
+      const state = await invoke<string>('login_startup', { enabled: null }).catch(() => 'unknown')
+      if (request === loginRequest.current) {
+        setLogin(state)
+        setLoginError(String(error))
+      }
+    }
+  }, [])
+  useEffect(() => {
+    if (modal !== 'settings') return
+    const refresh = () => void syncLogin()
+    refresh()
+    window.addEventListener('focus', refresh)
+    return () => window.removeEventListener('focus', refresh)
+  }, [modal, syncLogin])
   const release = useRelease()
   const scroller = useRef<HTMLElement>(null)
   const en = settings.language === 'en' || (!settings.language && !navigator.language.startsWith('zh'))
@@ -155,6 +180,7 @@ function App() {
   const palette = isDark ? night : colors
 
   // Keep snapshots and selection deltas in issue order, even with asynchronous IPC.
+  const phaseVersion = useRef(0)
   const pending = useRef(Promise.resolve())
   const act = useCallback<Act>((cmd, args) => {
     if (cmd === 'cancel_scan') return invoke<void>(cmd).catch((e) => fail(String(e)))
@@ -168,6 +194,7 @@ function App() {
         if (cmd !== 'get_state') await invoke(cmd, args)
         if (!['update_settings', 'reveal_in_explorer', 'scan_browser_privacy'].includes(cmd)) {
           for (let attempt = 0; attempt < 3; attempt++) {
+            const version = phaseVersion.current
             const state = await invoke<Model>('get_state')
             const prev = lastReport.current
             state.report = !state.hasReport
@@ -180,7 +207,7 @@ function App() {
                   })
             if (state.hasReport && !state.report) continue
             lastReport.current = { scope: state.scope, revision: state.revision, report: state.report }
-            set(state)
+            set((old) => old && version !== phaseVersion.current ? { ...state, phase: old.phase } : state)
             break
           }
         }
@@ -213,7 +240,10 @@ function App() {
       (k) =>
         listen(k, (e) => {
           if (k === 'scan-error') fail(String(e.payload))
-          if (k === 'scan-progress') set((s) => s && { ...s, phase: e.payload as Model['phase'] })
+          if (k === 'scan-progress') {
+            phaseVersion.current++
+            set((s) => s && { ...s, phase: e.payload as Model['phase'] })
+          }
           else if (k === 'clean-progress') set((s) => s && { ...s, run: e.payload as Model['run'] })
           else refresh()
         }),
@@ -347,7 +377,7 @@ function App() {
   )
   const { report: r, plan, demo, phase } = m
   const scanning = phase !== 'idle',
-    progress = typeof phase === 'object' ? phase.scanning : null
+    progress = typeof phase === 'object' ? phase.scanning ?? phase.recognizing ?? phase.saving : null
   const names = en
     ? [
         'Projects',
@@ -464,12 +494,18 @@ function App() {
         '只读统计 · 请在应用内管理存储',
         '清除记录前请完全退出浏览器及其后台进程',
       ]
+  const stage =
+    typeof phase === 'object' && phase.recognizing
+      ? t('正在识别文件…', 'Identifying files…')
+      : typeof phase === 'object' && phase.saving
+        ? t('正在保存报告…', 'Saving report…')
+        : null
   const status = scanning
-    ? progress
-      ? fmt(progress.bytes) + ' · ' + progress.files.toLocaleString() + t(' 个文件', ' files')
-      : phase === 'loading' && m.live === 'catchingUp'
-        ? t('正在同步…', 'Syncing…')
-        : t('正在分析…', 'Analyzing…')
+    ? stage ?? (progress
+        ? fmt(progress.bytes) + ' · ' + progress.files.toLocaleString() + t(' 个文件', ' files')
+        : phase === 'loading' && m.live === 'catchingUp'
+          ? t('正在同步…', 'Syncing…')
+          : t('正在分析…', 'Analyzing…'))
     : demo
       ? t('演示模式', 'Demo')
       : m.live === 'live'
@@ -875,6 +911,12 @@ function App() {
                   <X size={19} />
                 </button>
               </header>
+              {scanning && (
+                <div className="prefsScan" role="status">
+                  <RefreshCw className="animate-spin" size={15} />
+                  {status}
+                </div>
+              )}
               <div className="prefsBody">
                 <h3>{t('界面', 'Appearance')}</h3>
                 <div className="prefsGroup">
@@ -908,7 +950,21 @@ function App() {
                 <h3>{t('启动与窗口', 'Startup and window')}</h3>
                 <div className="prefsGroup">
                   <label>
-                    {t('启动时自动扫描', 'Scan automatically at startup')}
+                    <span>
+                      {t('登录 Windows 时启动', 'Start when I sign in to Windows')}
+                      {login === 'blocked' && <small>{t('已被 Windows 禁用，请在系统启动应用设置中启用', 'Enable this app in Windows Startup settings.')}</small>}
+                      {login === 'other' && <small>{t('已注册其他路径，开启将改用当前程序', 'Another path is registered. Turn on to use this copy.')}</small>}
+                      {loginError && <small role="alert">{t('无法读取或更改登录启动设置', 'Cannot read or change login startup')} ({loginError})</small>}
+                    </span>
+                    <input
+                      type="checkbox"
+                      checked={login === 'on'}
+                      disabled={['loading', 'unknown', 'blocked'].includes(login)}
+                      onChange={(e) => void syncLogin(e.target.checked)}
+                    />
+                  </label>
+                  <label>
+                    {t('打开应用时自动扫描', 'Scan when the app opens')}
                     <input
                       type="checkbox"
                       checked={settings.autoScan}
@@ -977,10 +1033,6 @@ function App() {
                 <UpdateCard t={t} release={release} demo={demo} />
               </div>
               <footer>
-                <small>
-                  Ctrl+R · {t('重新扫描', 'Rescan')}　Ctrl+, · {t('设置', 'Settings')}　Esc ·{' '}
-                  {t('关闭', 'Close')}
-                </small>
                 <button className="primary" onClick={() => show('')}>
                   {t('完成', 'Done')}
                 </button>

@@ -25,7 +25,7 @@ model!(LiveState {
     CatchingUp,
     Live
 });
-model!(ScanPhase{Idle,Loading,Scanning{files:u64,bytes:u64},Recognizing{message:String},Cleaning{current:String,done:usize,total:usize}});
+model!(ScanPhase{Idle,Loading,Scanning{files:u64,bytes:u64},Recognizing{files:u64,bytes:u64},Saving{files:u64,bytes:u64},Cleaning{current:String,done:usize,total:usize}});
 pub type ScanProgress = ScanPhase;
 model!(CleanRunState {
     Running,

@@ -1,6 +1,13 @@
 use super::*;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 pub(super) const ALL: &str = "__all__";
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Stage {
+    Walking,
+    Recognizing,
+    Saving,
+}
+
 #[derive(Default)]
 pub(super) struct Slot {
     pub report: Option<Arc<Report>>,
@@ -10,6 +17,7 @@ pub(super) struct Slot {
     pub dirty: Arc<AtomicBool>,
     pub writer: Arc<Mutex<()>>,
     pub live: bool,
+    stage: Option<Stage>,
     pub progress: (u64, u64),
     pub privacy: bool,
 }
@@ -64,7 +72,21 @@ impl AppState {
             .slots
             .values()
             .fold((0, 0), |(f, b), p| (f + p.progress.0, b + p.progress.1));
-        ScanPhase::Scanning { files, bytes }
+        // Parallel drives share one indicator. Show the earliest active operation.
+        match self.slots.values().filter_map(|p| p.stage).min() {
+            Some(Stage::Walking) => ScanPhase::Scanning { files, bytes },
+            Some(Stage::Recognizing) => ScanPhase::Recognizing { files, bytes },
+            Some(Stage::Saving) => ScanPhase::Saving { files, bytes },
+            None => ScanPhase::Loading,
+        }
+    }
+    fn notify_progress(&mut self, app: &AppHandle) {
+        let phase = self.progress();
+        if self.phase != phase {
+            self.phase = phase;
+            // Serialize notifications with state changes from other drives.
+            let _ = app.emit("scan-progress", &self.phase);
+        }
     }
     pub fn project(&mut self) {
         let ids: HashSet<_> = self
@@ -260,6 +282,7 @@ pub(super) fn begin(
         m.scope = ALL.into();
     }
     for p in m.slots.values_mut() {
+        p.stage = None;
         p.progress = (0, 0)
     }
     for v in &targets {
@@ -291,7 +314,17 @@ pub(super) fn begin(
                         if cancel.stopped() {
                             return;
                         }
-                        if let Err(e) = scan_one(&app, &state, &v, &cancel, resume) {
+                        let result = scan_one(&app, &state, &v, &cancel, resume);
+                        {
+                            let mut m = state.lock().unwrap();
+                            if let Some(p) = m.slots.get_mut(&v.id) {
+                                p.stage = None;
+                            }
+                            if m.slots.values().any(|p| p.stage.is_some()) {
+                                m.notify_progress(&app);
+                            }
+                        }
+                        if let Err(e) = result {
                             if !cancel.stopped() {
                                 let _ = app.emit("scan-error", format!("{} {e}", v.mount_point));
                             }
@@ -303,6 +336,7 @@ pub(super) fn begin(
         let mut m = state.lock().unwrap();
         m.slots.retain(|_, p| p.report.is_some());
         m.phase = ScanPhase::Idle;
+        let _ = app.emit("scan-progress", &m.phase);
         m.project();
         drop(m);
         update(&app);
@@ -323,25 +357,26 @@ fn scan_one(
     } else {
         disk_core::scanner::scan_best
     };
-    let progress = |files, bytes| {
+    let progress = |stage, files, bytes| {
         let mut m = state.lock().unwrap();
         if let Some(p) = m.slots.get_mut(&v.id) {
+            p.stage = Some(stage);
             p.progress = (files, bytes);
-            m.phase = m.progress();
-            let phase = m.phase.clone();
-            drop(m);
-            let _ = app.emit("scan-progress", phase);
+            m.notify_progress(app);
         }
     };
-    let t = engine(root, &v.id, c, &progress).map_err(err)?;
+    let walk = |files, bytes| progress(Stage::Walking, files, bytes);
+    walk(0, 0);
+    let t = engine(root, &v.id, c, &walk).map_err(err)?;
     if c.stopped() {
         return Ok(());
     }
-    progress(t.nodes[0].files, t.nodes[0].bytes);
+    let (files, bytes) = (t.nodes[0].files, t.nodes[0].bytes);
     let vol = volume::current(root).map_err(err)?;
     if vol.id != v.id {
         return Err("Volume changed".into());
     }
+    progress(Stage::Recognizing, files, bytes);
     let r = Arc::new(report(&t, vol));
     if c.stopped() {
         return Ok(());
@@ -392,6 +427,7 @@ fn scan_one(
     let initial_dirty = dirty.clone();
     let snapshot = initial_tree.read().unwrap();
     thread::spawn(move || {
+        let activity = std::cell::RefCell::new(disk_core::activity::ActivityCache::default());
         LiveIndex::run_tracked(tree.clone(), token.clone(), dirty.clone(), |save| {
             let Ok(vol) = volume::current(&root) else {
                 return;
@@ -405,7 +441,9 @@ fn scan_one(
                     return;
                 }
                 let t = tree.read().unwrap();
-                let r = report(&t, vol);
+                let r = disk_core::recognizers::report_with_activity(&t, vol, || {
+                    activity.borrow_mut().load_for_tree(&t)
+                });
                 if save
                     && !token.stopped()
                     && ReportStore::open().and_then(|db| db.save(&r, &t)).is_ok()
@@ -487,6 +525,7 @@ fn scan_one(
         }
     });
     let t = snapshot;
+    progress(Stage::Saving, files, bytes);
     match ReportStore::open().and_then(|db| db.save(&r, &t)) {
         Ok(()) if t.tree_revision == initial_revision => initial_dirty.store(false, SeqCst),
         Err(e) => {
@@ -616,6 +655,39 @@ mod tests {
         assert_eq!(m.selected, HashSet::from(["C:\\App".into()]));
     }
     #[test]
+    fn parallel_scan_reports_earliest_active_stage_and_keeps_totals() {
+        let mut m = AppState::default();
+        for id in ["a", "b"] {
+            m.slots.insert(
+                id.into(),
+                Slot {
+                    stage: Some(Stage::Walking),
+                    progress: (3, 20),
+                    ..Default::default()
+                },
+            );
+        }
+        m.slots.get_mut("a").unwrap().stage = Some(Stage::Recognizing);
+        assert_eq!(
+            json!(m.progress()),
+            json!({"scanning":{"files":6,"bytes":40}})
+        );
+        m.slots.get_mut("b").unwrap().stage = Some(Stage::Recognizing);
+        m.slots.get_mut("a").unwrap().stage = Some(Stage::Saving);
+        assert_eq!(
+            json!(m.progress()),
+            json!({"recognizing":{"files":6,"bytes":40}})
+        );
+        m.slots.get_mut("b").unwrap().stage = None;
+        assert_eq!(
+            json!(m.progress()),
+            json!({"saving":{"files":6,"bytes":40}})
+        );
+        m.slots.get_mut("a").unwrap().stage = None;
+        assert_eq!(m.progress(), ScanPhase::Loading);
+    }
+
+    #[test]
     fn scoped_routes_and_busy_exit() {
         let mut m = AppState {
             scope: ALL.into(),
@@ -628,6 +700,7 @@ mod tests {
                 root.into(),
                 Slot {
                     report: Some(fixture(root)),
+                    stage: Some(Stage::Walking),
                     progress: (3, 20),
                     ..Default::default()
                 },

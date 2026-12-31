@@ -41,7 +41,7 @@ export function UpdateCard({
     <div className="prefsGroup">
       <div className="versionRow">
         <span>
-          SuckYourDisk　v{info?.current || '0.1.2'}
+          SuckYourDisk　v{info?.current || '0.1.3'}
           <small role="status">{status}</small>
         </span>
         <button disabled={demo || loading} onClick={check}>

@@ -127,6 +127,18 @@ pub fn replace_browsers(r: &mut Report, browsers: Vec<Thing>) {
 }
 
 pub fn report(t: &ScanTree, v: VolumeInfo) -> Report {
+    report_with_activity(t, v, ActivityIndex::load)
+}
+
+pub(crate) fn is_project(n: &SmNode) -> bool {
+    n.dir && n.marks & 4095 != 0
+}
+
+pub fn report_with_activity(
+    t: &ScanTree,
+    v: VolumeInfo,
+    load: impl FnOnce() -> ActivityIndex,
+) -> Report {
     let mut things = vec![];
     dev_cache::collect(t, &mut things);
     models::collect(t, &mut things);
@@ -134,12 +146,12 @@ pub fn report(t: &ScanTree, v: VolumeInfo) -> Report {
     system::collect(t, &mut things, &v);
     apps::collect(t, &mut things);
     browsers::collect(t, &mut things);
-    let a = ActivityIndex::load();
+    let a = std::cell::LazyCell::new(load);
     for (i, n) in t.nodes.iter().enumerate() {
         if n.dir && n.files >= 24 && n.marks & SM_M_IMAGE_SEQUENCE != 0 {
             things.extend(media_frames::scan(Path::new(&t.path(i))))
         }
-        if n.dir && n.marks & 4095 != 0 {
+        if is_project(n) {
             project::collect(t, i, &a, &mut things)
         }
     }

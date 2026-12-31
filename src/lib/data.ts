@@ -96,7 +96,7 @@ export type Model = {
   demo: boolean
   live: string
   revision: number
-  phase: string | { scanning?: { files: number; bytes: number }; recognizing?: { message: string } }
+  phase: string | Partial<Record<'scanning' | 'recognizing' | 'saving', { files: number; bytes: number }>>
   report: Report | null
   selected: string[]
   plan: { items: Item[]; estimate: number }
