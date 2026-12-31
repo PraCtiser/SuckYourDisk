@@ -95,6 +95,21 @@ cargo build --workspace --release
 
 ---
 
+### Windows 多工作区构建
+
+在仓库根目录运行下列可选命令。无需改动全局配置，CI 和常规开发仍可直接使用 `npm ci`、`npm run build` 和 Cargo。
+
+| 命令 | 用途 |
+| --- | --- |
+| `node tools/workspace.mjs test` | 构建前端并运行 `cargo test --workspace --locked` |
+| `node tools/workspace.mjs frontend` | 仅构建前端，输出到当前工作区的 dist |
+| `node tools/workspace.mjs cargo build --locked --workspace --release` | 复用 Rust 构建缓存，可将 cargo 后的参数换成其他 Cargo 命令 |
+| `node tools/workspace.mjs archive <附件目录>` | 按当前 package.json 版本和 SHA256SUMS.txt 校验 NSIS、MSI、便携 ZIP 并归档到主工作区 releases/v版本号，已有同名文件必须一致 |
+
+脚本通过 Git 公共目录定位主工作区。主工作区在 D 盘时，Cargo 下载缓存和构建输出都在 D 盘的项目 .cache 下。串行任务使用 target/shared，并发任务使用独立的 parallel-N 目录。每个任务占用一个 .busy 文件，异常中止后先核对其中的 PID、工作区和子进程，确认退出后才移除对应标记。同一个工作区的 dist 只允许一个构建写入。
+
+前端按 package.json、package-lock.json、Node 版本、平台、架构和 NODE_ENV 分组。首次运行用 npm ci 安装，后续在同一依赖目录下创建临时副本，通过 Node 的父目录解析复用依赖。主工作区同卷时使用项目 .cache，其他工作区使用同卷的 %LOCALAPPDATA%/SuckYourDisk-build。构建成功或报错后移除本次临时副本，保留依赖和 dist。此模式仅复制前端输入，Tailwind 扫描范围可能与完整仓库不同。正式发布仍使用完整检出的标准构建流程。
+
 ## License
 
 MIT License — see [`LICENSE`](./LICENSE).

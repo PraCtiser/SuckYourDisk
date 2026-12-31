@@ -1,4 +1,5 @@
 /.cache/
+/releases/
 /target/
 /node_modules/
 /dist/
