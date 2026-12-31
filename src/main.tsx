@@ -1,3 +1,4 @@
+import { TitleBar } from './TitleBar'
 import { createRoot } from 'react-dom/client'
 import { Component, memo, useMemo, useCallback, useState, useEffect, useRef } from 'react'
 import { invoke } from '@tauri-apps/api/core'
@@ -334,7 +335,13 @@ function App() {
     () => rows.reduce((n, x) => n + (!q && page === 5 ? x.bytes : x.reclaimable), 0),
     [rows, q, page],
   )
-  if (!m) return <div className="center">{error || 'SuckYourDisk'}</div>
+  const titleBar = !mini && <TitleBar t={t} />
+  if (!m) return (
+    <div className={'app ' + (mini ? 'mini ' : '') + (isDark ? 'dark' : '')}>
+      {titleBar}
+      <div className="center flex-1">{error || 'SuckYourDisk'}</div>
+    </div>
+  )
   const { report: r, plan, demo, phase } = m
   const scanning = phase !== 'idle',
     progress = typeof phase === 'object' ? phase.scanning : null
@@ -499,15 +506,12 @@ function App() {
   )
   return (
     <div className={'app ' + (isDark ? 'dark' : '')}>
+      {titleBar}
       {m.run ? (
         <CleanRunView run={m.run} act={act} t={t} />
       ) : (
         <>
           <aside>
-            <div className="brand">
-              <span />
-              SuckYourDisk
-            </div>
             {overviewButton}
             <div className="nav">
               {titles.map((label, i) => {

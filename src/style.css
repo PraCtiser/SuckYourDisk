@@ -12,7 +12,16 @@ small{display:block;color:var(--muted);white-space:nowrap;overflow:hidden;text-o
 h1,h2,h3,b,strong{font-weight:600}
 h1{font-size:30px}h2{font-size:23px}h3{font-size:18px}h4{font-size:12px;color:var(--muted);margin:14px 9px 5px;font-weight:600}
 aside{display:flex;flex-direction:column;width:220px;min-width:220px;background:var(--side);padding:10px 13px 15px;border-right:1px solid var(--line)}
-.brand{display:flex;align-items:center;font-weight:700;gap:9px;font-size:16px;padding:10px 9px 17px}
+.app:not(.mini){--caption:40px;padding-top:var(--caption)}
+.titleBar{position:fixed;inset:0 0 auto;height:var(--caption);display:flex;user-select:none;background:var(--bg)}
+.brand{display:flex;align-items:center;font-weight:700;gap:9px;font-size:15px;padding-left:22px;width:220px;background:var(--side);border-right:1px solid var(--line);pointer-events:none}
+.titleBar button{width:46px;justify-content:center;padding:0;background:none;border-radius:0;font:10px "Segoe Fluent Icons","Segoe MDL2 Assets";cursor:default}
+.titleBar button:first-of-type{margin-left:auto}
+.titleBar button:enabled:hover{background:var(--line);color:inherit}
+.titleBar button:active{transform:none}
+.titleBar button.closeWindow:enabled:hover{background:#c42b1c;color:white}
+.titleBar button:focus-visible{outline:2px solid var(--blue);outline-offset:-3px}
+.app .overlay{top:var(--caption);height:auto}
 .brand span{width:24px;height:24px;border-radius:50%;background:conic-gradient(#42d6ee 35%,white 0);box-shadow:inset 0 0 0 4px var(--blue);position:relative}
 .brand span:after{content:"";position:absolute;inset:8px;background:var(--blue);border-radius:50%}
 aside button{display:flex;width:100%;background:none;padding:6px 9px;gap:10px;overflow:hidden}
@@ -58,7 +67,7 @@ code,.warn{font-size:12px;overflow-wrap:anywhere}code{color:var(--muted)}
 .pulse{animation:breathe 1.8s infinite alternate}@keyframes breathe{to{box-shadow:0 0 50px #007aff42}}
 .toast{position:fixed;bottom:13px;right:13px;background:#993d28;color:white;padding:8px 16px;border-radius:13px;z-index:9;max-width:70vw;overflow-wrap:anywhere}
 .external>*{margin:12px}
-@media(min-width:1100px){.gridCards{grid-template-columns:repeat(4,1fr)}}@media(max-height:700px){aside button{padding-block:4px}h4{margin-top:8px}.brand{padding-block:6px}}
+@media(min-width:1100px){.gridCards{grid-template-columns:repeat(4,1fr)}}@media(max-height:700px){aside button{padding-block:4px}h4{margin-top:8px}}
 
 .mini{flex-direction:column;justify-content:space-between;padding:18px;width:280px;border-radius:16px;border:1px solid var(--line);background:var(--panel)}
 .mini .big{font-size:44px}.mini .capacity{height:9px}.mini .primary{justify-content:center}
