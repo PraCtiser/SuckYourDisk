@@ -1,6 +1,6 @@
 [package]
 name="suck-your-disk"
-version="0.1.3"
+version="0.1.4"
 edition="2021"
 authors= ["SuckYourDisk contributors"]
 description="Windows disk usage analyzer and cleanup utility"
