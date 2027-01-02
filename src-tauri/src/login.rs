@@ -11,14 +11,28 @@ fn optional<T>(value: io::Result<T>) -> io::Result<Option<T>> {
     }
 }
 
+pub const FLAG: &str = "--autostart";
+
+fn command_line(path: &str) -> String {
+    format!(r#""{path}" {FLAG}"#)
+}
+
+#[test]
+fn quoted_command() {
+    assert_eq!(
+        command_line("C:/My Apps/disk.exe"),
+        r#""C:/My Apps/disk.exe" --autostart"#
+    );
+}
+
 fn configure(name: &str, enabled: Option<bool>) -> io::Result<&'static str> {
     let user = RegKey::predef(HKEY_CURRENT_USER);
     let exe = std::env::current_exe()?;
-    let command = format!(
-        "\"{}\"",
-        exe.to_str()
-            .ok_or_else(|| io::Error::from(ErrorKind::InvalidData))?
-    );
+    let path = exe
+        .to_str()
+        .ok_or_else(|| io::Error::from(ErrorKind::InvalidData))?;
+    let command = command_line(path);
+    let legacy = format!(r#""{path}""#);
     let read = || {
         optional(
             user.open_subkey(RUN)
@@ -37,7 +51,9 @@ fn configure(name: &str, enabled: Option<bool>) -> io::Result<&'static str> {
             }
             let (key, _) = user.create_subkey(RUN)?;
             key.set_value(name, &command)?;
-        } else if read()?.is_some_and(|v| v.eq_ignore_ascii_case(&command)) {
+        } else if read()?
+            .is_some_and(|v| v.eq_ignore_ascii_case(&command) || v.eq_ignore_ascii_case(&legacy))
+        {
             user.open_subkey_with_flags(RUN, KEY_SET_VALUE)?
                 .delete_value(name)?;
         }
@@ -45,6 +61,7 @@ fn configure(name: &str, enabled: Option<bool>) -> io::Result<&'static str> {
     let value = read()?;
     Ok(match value {
         None => "off",
+        Some(v) if v.eq_ignore_ascii_case(&legacy) => "legacy",
         Some(v) if !v.eq_ignore_ascii_case(&command) => "other",
         Some(_) if blocked => "blocked",
         Some(_) => "on",
@@ -73,7 +90,7 @@ fn login_roundtrip() {
     assert_eq!(configure(&name, Some(true)).unwrap(), "on");
     assert_eq!(
         guard.0.get_value::<String, _>(&name).unwrap(),
-        format!("\"{}\"", std::env::current_exe().unwrap().display())
+        command_line(std::env::current_exe().unwrap().to_str().unwrap())
     );
     assert_eq!(configure(&name, None).unwrap(), "on");
     assert_eq!(configure(&name, Some(false)).unwrap(), "off");

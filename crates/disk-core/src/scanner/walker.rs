@@ -359,6 +359,23 @@ fn scan_inner(
     finish(job)
 }
 // Keep one pool through a burst, then release its worker stacks and TLS buffers.
+thread_local! {
+    static BACKGROUND: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+// Only called on dedicated threads. Windows restores scheduling on thread exit.
+pub fn background_priority(background: bool) {
+    use windows::Win32::System::Threading::*;
+    if background {
+        BACKGROUND.set(true);
+        unsafe {
+            if SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN).is_err() {
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+        }
+    }
+}
+
 fn scan_pool() -> std::io::Result<Arc<rayon::ThreadPool>> {
     use std::time::Duration;
     type Lease = (Arc<rayon::ThreadPool>, Instant);
@@ -415,7 +432,9 @@ pub(super) fn batches(
         keep: Default::default(),
     };
     let j = &job;
+    let background = BACKGROUND.get();
     rayon::ThreadPoolBuilder::new()
+        .start_handler(move |_| background_priority(background))
         .num_threads(8)
         .build()?
         .scope(|scope| {

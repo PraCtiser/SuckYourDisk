@@ -251,11 +251,40 @@ fn batches(disks: Vec<(Option<u32>, VolumeInfo)>) -> Vec<Vec<VolumeInfo>> {
     }
     groups.into_values().collect()
 }
+pub(super) fn begin_startup(
+    app: AppHandle,
+    ids: Vec<String>,
+    background: bool,
+) -> Result<(), String> {
+    start(app, ids, true, true, background)
+}
+
+fn startup_superseded(resume: bool, generation: u64) -> bool {
+    resume && generation != 0
+}
+
+#[test]
+fn completed_manual_scan_supersedes_timer() {
+    assert!(!startup_superseded(true, 0));
+    assert!(startup_superseded(true, 1));
+    assert!(!startup_superseded(false, 1));
+}
+
 pub(super) fn begin(
     app: AppHandle,
     ids: Vec<String>,
     replace: bool,
     resume: bool,
+) -> Result<(), String> {
+    start(app, ids, replace, resume, false)
+}
+
+fn start(
+    app: AppHandle,
+    ids: Vec<String>,
+    replace: bool,
+    resume: bool,
+    background: bool,
 ) -> Result<(), String> {
     let mut seen = HashSet::new();
     let targets: Vec<_> = volume::list()
@@ -269,6 +298,9 @@ pub(super) fn begin(
     let mut m = state.lock().unwrap();
     if m.demo || m.busy() {
         return Err("Busy".into());
+    }
+    if startup_superseded(resume, m.generation) {
+        return Ok(());
     }
     if replace {
         m.slots.retain(|id, p| {
@@ -297,6 +329,7 @@ pub(super) fn begin(
     drop(m);
     update(&app);
     thread::spawn(move || {
+        background_priority(background);
         let groups = batches(
             targets
                 .into_iter()
@@ -306,27 +339,31 @@ pub(super) fn begin(
         let queue = Mutex::new(groups.into_iter());
         thread::scope(|scope| {
             for _ in 0..2 {
-                scope.spawn(|| loop {
-                    let Some(group) = queue.lock().unwrap().next() else {
-                        break;
-                    };
-                    for v in group {
-                        if cancel.stopped() {
-                            return;
-                        }
-                        let result = scan_one(&app, &state, &v, &cancel, resume);
-                        {
-                            let mut m = state.lock().unwrap();
-                            if let Some(p) = m.slots.get_mut(&v.id) {
-                                p.stage = None;
+                scope.spawn(|| {
+                    background_priority(background);
+                    loop {
+                        let Some(group) = queue.lock().unwrap().next() else {
+                            break;
+                        };
+                        for v in group {
+                            if cancel.stopped() {
+                                return;
                             }
-                            if m.slots.values().any(|p| p.stage.is_some()) {
-                                m.notify_progress(&app);
+                            let result = scan_one(&app, &state, &v, &cancel, resume);
+                            {
+                                let mut m = state.lock().unwrap();
+                                if let Some(p) = m.slots.get_mut(&v.id) {
+                                    p.stage = None;
+                                }
+                                if m.slots.values().any(|p| p.stage.is_some()) {
+                                    m.notify_progress(&app);
+                                }
                             }
-                        }
-                        if let Err(e) = result {
-                            if !cancel.stopped() {
-                                let _ = app.emit("scan-error", format!("{} {e}", v.mount_point));
+                            if let Err(e) = result {
+                                if !cancel.stopped() {
+                                    let _ =
+                                        app.emit("scan-error", format!("{} {e}", v.mount_point));
+                                }
                             }
                         }
                     }

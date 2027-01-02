@@ -234,7 +234,6 @@ function App() {
     }
   }
   useEffect(() => {
-    refresh()
     invoke<typeof settings>('get_settings').then(configure)
     const events = ['live-update', 'report-updated', 'scan-progress', 'clean-progress', 'scan-error'].map(
       (k) =>
@@ -248,6 +247,7 @@ function App() {
           else refresh()
         }),
     )
+    void Promise.allSettled(events).then(refresh)
     const listener = () => dark(pref.matches)
     pref.addEventListener('change', listener)
     return () => {
@@ -951,7 +951,9 @@ function App() {
                 <div className="prefsGroup">
                   <label>
                     <span>
-                      {t('登录 Windows 时启动', 'Start when I sign in to Windows')}
+                      {t('开机自启后自动扫描', 'Scan automatically at Windows sign-in')}
+                      <small>{t('静默驻留托盘，45 秒后低优先级扫描，不弹出主窗口。', 'Stay in the tray and scan at low priority after 45 seconds.')}</small>
+                      {login === 'legacy' && <small>{t('当前为普通登录启动。开启可切换为静默扫描。', 'Standard startup is active. Turn on to switch to silent scanning.')}</small>}
                       {login === 'blocked' && <small>{t('已被 Windows 禁用，请在系统启动应用设置中启用', 'Enable this app in Windows Startup settings.')}</small>}
                       {login === 'other' && <small>{t('已注册其他路径，开启将改用当前程序', 'Another path is registered. Turn on to use this copy.')}</small>}
                       {loginError && <small role="alert">{t('无法读取或更改登录启动设置', 'Cannot read or change login startup')} ({loginError})</small>}
@@ -964,7 +966,7 @@ function App() {
                     />
                   </label>
                   <label>
-                    {t('打开应用时自动扫描', 'Scan when the app opens')}
+                    {t('手动启动应用时自动扫描', 'Scan on manual startup')}
                     <input
                       type="checkbox"
                       checked={settings.autoScan}

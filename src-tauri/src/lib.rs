@@ -872,7 +872,22 @@ impl AppState {
     }
 }
 static CLOSE_TO_TRAY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+fn silent_start(args: impl Iterator<Item = std::ffi::OsString>) -> bool {
+    args.skip(1).any(|arg| arg == login::FLAG)
+}
+
+#[test]
+fn startup_arguments() {
+    let parse = |args: &[&str]| silent_start(args.iter().map(std::ffi::OsString::from));
+    assert!(parse(&["disk.exe", "--autostart"]));
+    assert!(!parse(&["--autostart", "--autostart=false"]));
+}
+
 pub fn run() {
+    let silent = silent_start(std::env::args_os());
+    let Some(instance) = desktop::Instance::acquire(silent) else {
+        return;
+    };
     let mut m = AppState::default();
     if std::env::args().any(|a| a == "--demo") {
         m.demo()
@@ -927,7 +942,7 @@ pub fn run() {
             get_day_detail,
             add_file
         ])
-        .setup(desktop::setup)
+        .setup(move |app| desktop::setup(app, silent, instance))
         .on_window_event(|w, event| match event {
             tauri::WindowEvent::Focused(false) if w.label() == "tray" => {
                 let _ = w.hide();

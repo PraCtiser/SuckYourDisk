@@ -61,7 +61,60 @@ fn popup(app: &AppHandle, point: tauri::PhysicalPosition<f64>) -> tauri::Result<
     w.show()?;
     w.set_focus()
 }
-pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
+// An auto-reset event remembers a launch even before setup finishes.
+pub struct Instance(windows::Win32::Foundation::HANDLE);
+// The waiter exclusively owns the kernel handle after setup.
+unsafe impl Send for Instance {}
+impl Drop for Instance {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(self.0);
+        }
+    }
+}
+impl Instance {
+    pub fn acquire(silent: bool) -> Option<Self> {
+        use windows::Win32::{Foundation::*, System::Threading::*};
+        unsafe {
+            let event = Self(
+                CreateEventW(
+                    None,
+                    false,
+                    false,
+                    windows::core::w!("Local\\com.suckyourdisk.desktop.open"),
+                )
+                .expect("startup event"),
+            );
+            if GetLastError() == ERROR_ALREADY_EXISTS {
+                if !silent {
+                    let _ = SetEvent(event.0);
+                }
+                return None;
+            }
+            Some(event)
+        }
+    }
+    fn listen(self, app: AppHandle) {
+        use windows::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::*};
+        while unsafe { WaitForSingleObject(self.0, INFINITE) } == WAIT_OBJECT_0 {
+            let a = app.clone();
+            if app
+                .run_on_main_thread(move || {
+                    let _ = show_main(a);
+                })
+                .is_err()
+            {
+                break;
+            }
+        }
+    }
+}
+
+pub fn setup(
+    app: &mut tauri::App,
+    silent: bool,
+    instance: Instance,
+) -> Result<(), Box<dyn std::error::Error>> {
     let menu = MenuBuilder::new(app)
         .text("open", "打开 SuckYourDisk")
         .text("scan", "立即扫描")
@@ -86,7 +139,7 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             "exit" => request_exit(a),
             _ => (),
         })
-        .on_tray_icon_event(|tray, e| {
+        .on_tray_icon_event(move |tray, e| {
             if EXITING.load(SeqCst) {
                 return;
             }
@@ -97,15 +150,35 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
                 ..
             } = e
             {
-                let _ = popup(tray.app_handle(), position);
+                let app = tray.app_handle();
+                if silent && app.get_webview_window("main").is_none() {
+                    let _ = show_main(app.clone());
+                } else {
+                    let _ = popup(app, position);
+                }
             }
         })
         .build(app)?;
     drop(tray);
+    if !silent {
+        show_main(app.handle().clone())?;
+    }
+    let handle = app.handle().clone();
+    thread::spawn(move || instance.listen(handle));
     let a = app.handle().clone();
     thread::spawn(move || devices(a));
     let a = app.handle().clone();
     thread::spawn(move || {
+        if silent {
+            let delay = std::env::var("SUCK_YOUR_DISK_AUTOSTART_DELAY_SECS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(45);
+            thread::sleep(std::time::Duration::from_secs(delay));
+            if TRAY_STOP.load(SeqCst) {
+                return;
+            }
+        }
         let settings = {
             let state = a.state::<Shared>();
             let m = state.lock().unwrap();
@@ -114,7 +187,12 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             }
             m.settings.clone()
         };
-        if settings.auto_scan {
+        let scan = if silent {
+            matches!(login::login_startup(None), Ok("on"))
+        } else {
+            settings.auto_scan
+        };
+        if scan {
             let ids = if settings.selected_volumes.is_empty() {
                 volume::list()
                     .into_iter()
@@ -124,7 +202,7 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 settings.selected_volumes
             };
-            let _ = begin(a.clone(), ids, true, true);
+            let _ = begin_startup(a.clone(), ids, silent);
         }
         let mut last_day = disk_core::store::today();
         let _ = TRAY_THREAD.set(thread::current());
